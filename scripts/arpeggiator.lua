@@ -27,7 +27,9 @@ function process_midi(message)
         local played = notes[state.index]
         state.played[note] = state.played[note] or {}
         table.insert(state.played[note], played)
+        local already_sounding = state.sounding[played] ~= nil
         state.sounding[played] = (state.sounding[played] or 0) + 1
+        if already_sounding then return {} end
         return {{status, played, velocity}}
     end
 

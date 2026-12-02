@@ -48,8 +48,10 @@ function process_midi(message)
         -- Return multiple MIDI messages, one for each chord note
         local messages = {}
         for i, note in ipairs(chord_notes) do
+            if not sounding[note] then
+                table.insert(messages, {status, note, velocity})
+            end
             sounding[note] = (sounding[note] or 0) + 1
-            table.insert(messages, {status, note, velocity})
         end
         return messages
         

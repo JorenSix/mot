@@ -171,6 +171,41 @@ mod correctness_tests {
     }
 
     #[test]
+    fn overlapping_chords_emit_one_attack_and_release_per_pitch() {
+        let p = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        let first = p.process_message(&[0x90, 60, 100]).unwrap();
+        let second = p.process_message(&[0x90, 64, 100]).unwrap();
+        assert!(first.contains(&vec![0x90, 64, 100]));
+        assert!(!second.contains(&vec![0x90, 64, 100]));
+        assert!(!p.process_message(&[0x80, 60, 0]).unwrap().contains(&vec![0x80, 64, 0]));
+        assert!(p.process_message(&[0x80, 64, 0]).unwrap().contains(&vec![0x80, 64, 0]));
+    }
+
+    #[test]
+    fn repeated_arpeggiator_notes_are_balanced() {
+        let p = LuaProcessor::new("scripts/arpeggiator.lua").unwrap();
+        assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
+        assert!(p.process_message(&[0x90, 60, 100]).unwrap().is_empty());
+        assert!(p.process_message(&[0x80, 60, 0]).unwrap().is_empty());
+        assert_eq!(p.process_message(&[0x90, 60, 0]).unwrap(), vec![vec![0x80, 60, 0]]);
+    }
+
+    #[test]
+    fn velocity_filter_matches_attacks_and_releases() {
+        let p = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        assert!(p.process_message(&[0x90, 60, 20]).unwrap().is_empty());
+        assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
+        assert!(p.process_message(&[0x80, 60, 0]).unwrap().is_empty());
+        assert_eq!(p.process_message(&[0x90, 60, 0]).unwrap(), vec![vec![0x90, 60, 0]]);
+        assert_eq!(p.process_message(&[0x91, 60, 100]).unwrap(), vec![vec![0x91, 60, 100]]);
+        assert_eq!(p.process_message(&[0x91, 60, 0]).unwrap(), vec![vec![0x91, 60, 0]]);
+        assert_eq!(p.process_message(&[0x90, 61, 100]).unwrap(), vec![vec![0x90, 61, 100]]);
+        assert!(p.process_message(&[0x90, 61, 100]).unwrap().is_empty());
+        assert!(p.process_message(&[0x80, 61, 0]).unwrap().is_empty());
+        assert_eq!(p.process_message(&[0x80, 61, 0]).unwrap(), vec![vec![0x80, 61, 0]]);
+    }
+
+    #[test]
     fn arpeggiator_releases_played_notes() {
         let p = LuaProcessor::new("scripts/arpeggiator.lua").unwrap();
         assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
