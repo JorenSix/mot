@@ -12,11 +12,7 @@ use std::str::FromStr;
 use rosc::OscPacket;
 use rosc::OscType;
 
-use once_cell::sync::OnceCell;
-
 use std::sync::Mutex;
-
-use std::ops::DerefMut;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -101,105 +97,42 @@ impl MidiEcho {
     }
 }
 
-struct OscToMidi {
-    midi_out: midi_io::MidiOut,
+struct OscToMidi<F> {
+    send_midi: F,
     verbose: bool,
-    osc_host_address: String,
     osc_path_address: String,
 }
 
-unsafe impl Sync for OscToMidi {}
-
-impl core::fmt::Debug for OscToMidi {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("OSC to MIDI")
-            .field("verbose", &self.verbose)
-            .field("osc_host_address", &self.osc_host_address)
-            .finish()
-    }
-}
-
-static INSTANCE: OnceCell<Mutex<OscToMidi>> = OnceCell::new();
-
-impl OscToMidi {
-    fn new(
-        osc_host_address: &str,
-        midi_out_port_index: usize,
-        verbose: bool,
-        osc_path_address: &str,
-    ) -> OscToMidi {
-        OscToMidi {
-            osc_host_address: osc_host_address.to_string(),
-            verbose: verbose,
-            midi_out: midi_io::MidiOut::new(midi_out_port_index).unwrap_or_else(midi_error),
-            osc_path_address: osc_path_address.to_string(),
-        }
-    }
-
-
-    fn send_midi_message(message: &[u8]) -> Result<(), String> {
-        INSTANCE
-            .get()
-            .expect("OSC to MIDI not initialized")
-            .lock()
-            .unwrap()
-            .deref_mut()
-            .midi_out
-            .send_full(message)
-    }
-
-    fn osc_path_address() -> String {
-        return INSTANCE
-            .get()
-            .expect("OSC to MIDI not initialized")
-            .lock()
-            .unwrap()
-            .deref_mut()
-            .osc_path_address
-            .to_string();
-    }
-
-    fn verbose() -> bool {
-        return INSTANCE
-            .get()
-            .expect("OSC to MIDI not initialized")
-            .lock()
-            .unwrap()
-            .deref_mut()
-            .verbose;
-    }
-
-    fn forward_osc_packet_to_midi(packet: OscPacket) -> u32 {
+impl<F> OscToMidi<F>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    fn forward_osc_packet_to_midi(&mut self, packet: OscPacket) -> u32 {
         match packet {
             OscPacket::Message(msg) => {
-                let path_address = OscToMidi::osc_path_address();
-
-                if msg.addr.as_str() == path_address {
-                    if OscToMidi::verbose() {
+                if msg.addr == self.osc_path_address {
+                    if self.verbose {
                         println!("OSC msg received: {:?}", msg);
                     }
                     match osc_midi_bytes(&msg.args) {
                         Some(midi_data) => {
-                            if let Err(error) = OscToMidi::send_midi_message(&midi_data) {
+                            if let Err(error) = (self.send_midi)(&midi_data) {
                                 eprintln!("{error}");
                                 return 1;
                             }
                         }
-                        None if OscToMidi::verbose() => eprintln!("Ignored invalid MIDI byte arguments"),
+                        None if self.verbose => eprintln!("Ignored invalid MIDI byte arguments"),
                         None => {}
                     }
-                } else {
-                    if OscToMidi::verbose() {
-                        println!("Ignored message on OSC address: {:?}", msg.addr.as_str());
-                    }
+                } else if self.verbose {
+                    println!("Ignored message on OSC address: {:?}", msg.addr.as_str());
                 }
             }
-
             OscPacket::Bundle(bundle) => {
                 println!("OSC Bundle: {:?}", bundle);
             }
         }
-        return 0;
+        0
     }
 }
 
@@ -216,6 +149,43 @@ fn osc_midi_bytes(args: &[OscType]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod osc_bridge_tests {
     use super::*;
+
+    fn message(path: &str, args: Vec<OscType>) -> OscPacket {
+        OscPacket::Message(rosc::OscMessage {
+            addr: path.to_string(),
+            args,
+        })
+    }
+
+    #[test]
+    fn bridge_preserves_order_and_filters_invalid_messages() {
+        let mut sent = Vec::new();
+        {
+            let mut bridge = OscToMidi {
+                send_midi: |bytes: &[u8]| {
+                    sent.push(bytes.to_vec());
+                    Ok(())
+                },
+                verbose: false,
+                osc_path_address: "/midi".into(),
+            };
+            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(144), OscType::Int(60), OscType::Int(100)])), 0);
+            assert_eq!(bridge.forward_osc_packet_to_midi(message("/other", vec![OscType::Int(1)])), 0);
+            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(1), OscType::Int(256)])), 0);
+            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(128), OscType::Int(60), OscType::Int(0)])), 0);
+        }
+        assert_eq!(sent, vec![vec![144, 60, 100], vec![128, 60, 0]]);
+    }
+
+    #[test]
+    fn bridge_stops_on_midi_send_failure() {
+        let mut bridge = OscToMidi {
+            send_midi: |_: &[u8]| Err("send failed".to_string()),
+            verbose: false,
+            osc_path_address: "/midi".into(),
+        };
+        assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(144)])), 1);
+    }
 
     #[test]
     fn rejects_invalid_messages_as_a_unit() {
@@ -431,7 +401,10 @@ fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBoo
     }
 }
 
-fn listen_osc(address: &str, service_name: &str, handler: fn(OscPacket) -> u32, running: Arc<AtomicBool>) {
+fn listen_osc<F>(address: &str, service_name: &str, handler: F, running: Arc<AtomicBool>)
+where
+    F: FnMut(OscPacket) -> u32,
+{
     let socket = UdpSocket::bind(address).unwrap_or_else(|error| {
         eprintln!("Could not bind OSC listener {address}: {error}");
         std::process::exit(1);
@@ -684,18 +657,17 @@ fn main() {
             let osc_method_address = sub_matches.get_one::<String>("osc_address").unwrap();
 
             if midi_io::MidiOut::check_midi_output_port_index(midi_output_index).unwrap_or_else(midi_error) {
-                let osc_to_midi = OscToMidi::new(
-                    osc_host_address,
-                    midi_output_index,
+                let mut midi_out = midi_io::MidiOut::new(midi_output_index).unwrap_or_else(midi_error);
+                let mut osc_to_midi = OscToMidi {
+                    send_midi: move |message: &[u8]| midi_out.send_full(message),
                     verbose,
-                    osc_method_address,
-                );
-                INSTANCE.set(Mutex::new(osc_to_midi)).unwrap();
+                    osc_path_address: osc_method_address.to_string(),
+                };
 
                 listen_osc(
                     osc_host_address,
                     "mot-osc-listener",
-                    OscToMidi::forward_osc_packet_to_midi,
+                    |packet| osc_to_midi.forward_osc_packet_to_midi(packet),
                     running.clone(),
                 );
             }

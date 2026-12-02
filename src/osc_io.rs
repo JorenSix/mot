@@ -36,14 +36,17 @@ impl OscSender {
     }
 }
 
-pub struct OscServer {
-    packet_handler: fn(OscPacket) -> u32,
+pub struct OscServer<F> {
+    packet_handler: F,
     pub last_returned: u32,
     pub is_listening: bool,
 }
 
-impl OscServer {
-    pub fn new(packet_handler: fn(OscPacket) -> u32) -> OscServer {
+impl<F> OscServer<F>
+where
+    F: FnMut(OscPacket) -> u32,
+{
+    pub fn new(packet_handler: F) -> OscServer<F> {
         OscServer {
             packet_handler: packet_handler,
             last_returned: 0,
@@ -111,6 +114,9 @@ impl OscServer {
         Ok(return_value)
     }
 
+}
+
+impl OscServer<fn(OscPacket) -> u32> {
     pub fn echo_osc_packet(packet: OscPacket) -> u32 {
         match packet {
             OscPacket::Message(msg) => {
@@ -197,6 +203,38 @@ mod baseline_tests {
         })).unwrap();
         sender.send_to(&bytes, address).unwrap();
         assert_eq!(thread.join().unwrap().unwrap(), 42);
+    }
+
+    #[test]
+    fn server_invokes_stateful_handler_in_arrival_order() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for value in [1, 2] {
+            let bytes = encoder::encode(&OscPacket::Message(OscMessage {
+                addr: "/test".into(),
+                args: vec![OscType::Int(value)],
+            })).unwrap();
+            sender.send_to(&bytes, address).unwrap();
+        }
+
+        let mut received = Vec::new();
+        let mut server = OscServer::new(|packet| {
+            if let OscPacket::Message(message) = packet {
+                received.push(message.args);
+            }
+            0
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let timeout_running = running.clone();
+        let timeout = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            timeout_running.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(server.listen_on_socket(socket, 2, running).unwrap(), 0);
+        timeout.join().unwrap();
+        drop(server);
+        assert_eq!(received, vec![vec![OscType::Int(1)], vec![OscType::Int(2)]]);
     }
 
     #[test]
