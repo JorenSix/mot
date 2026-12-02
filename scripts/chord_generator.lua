@@ -13,6 +13,7 @@ end
 
 -- Store active notes to generate matching note-offs
 local active_chords = {}
+local sounding_notes = {}
 
 function process_midi(message)
     if #message < 3 then
@@ -23,6 +24,11 @@ function process_midi(message)
     local msg_type = get_message_type(status)
     local root_note = message[2]
     local velocity = message[3]
+    local channel = status & 0x0F
+    active_chords[channel] = active_chords[channel] or {}
+    sounding_notes[channel] = sounding_notes[channel] or {}
+    local chords = active_chords[channel]
+    local sounding = sounding_notes[channel]
     
     if msg_type == NOTE_ON and velocity > 0 then
         -- Generate chord for note-on
@@ -36,29 +42,38 @@ function process_midi(message)
         end
         
         -- Store chord for later note-off
-        active_chords[root_note] = chord_notes
+        chords[root_note] = chords[root_note] or {}
+        table.insert(chords[root_note], chord_notes)
         
         -- Return multiple MIDI messages, one for each chord note
         local messages = {}
         for i, note in ipairs(chord_notes) do
-            table.insert(messages, {status, note, velocity})
+            if not sounding[note] then
+                table.insert(messages, {status, note, velocity})
+            end
+            sounding[note] = (sounding[note] or 0) + 1
         end
         return messages
         
     elseif msg_type == NOTE_OFF or (msg_type == NOTE_ON and velocity == 0) then
         -- Generate note-off for the chord
-        if active_chords[root_note] then
-            local chord_notes = active_chords[root_note]
-            active_chords[root_note] = nil
+        if chords[root_note] and #chords[root_note] > 0 then
+            local chord_notes = table.remove(chords[root_note], 1)
+            if #chords[root_note] == 0 then chords[root_note] = nil end
             
             -- Return note-off messages for all chord notes
             local messages = {}
             local note_off_status = (msg_type == NOTE_OFF) and status or (NOTE_OFF | (status & 0x0F))
             for i, note in ipairs(chord_notes) do
-                table.insert(messages, {note_off_status, note, velocity})
+                sounding[note] = sounding[note] - 1
+                if sounding[note] == 0 then
+                    sounding[note] = nil
+                    table.insert(messages, {note_off_status, note, velocity})
+                end
             end
             return messages
         end
+        return {}
     end
     
     -- Pass through other messages in array format

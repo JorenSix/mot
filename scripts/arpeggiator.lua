@@ -1,76 +1,51 @@
--- Arpeggiator - Generates arpeggios from held notes
--- Note: This is a simplified version for demonstration
--- A full arpeggiator would need timing/clock handling
-
+-- A simple event-driven arpeggiator. Each incoming note-on advances the pattern.
+-- A clock-driven arpeggiator needs a separate timing source.
 local NOTE_ON = 0x90
 local NOTE_OFF = 0x80
-
--- Store held notes
-local held_notes = {}
-local arp_index = 0
-
-local function get_message_type(status)
-    return status & 0xF0
-end
-
-local function add_note(note)
-    -- Add note if not already in list
-    for i, n in ipairs(held_notes) do
-        if n == note then
-            return
-        end
-    end
-    table.insert(held_notes, note)
-    table.sort(held_notes)
-end
-
-local function remove_note(note)
-    for i, n in ipairs(held_notes) do
-        if n == note then
-            table.remove(held_notes, i)
-            return
-        end
-    end
-end
+local channels = {}
 
 function process_midi(message)
-    if #message < 3 then
-        return {message}  -- Return in array format
+    if #message < 3 then return {message} end
+
+    local status, note, velocity = message[1], message[2], message[3]
+    local kind = status & 0xF0
+    if kind ~= NOTE_ON and kind ~= NOTE_OFF then return {message} end
+
+    local channel = status & 0x0F
+    local state = channels[channel]
+    if not state then
+        state = {held = {}, played = {}, sounding = {}, index = 0}
+        channels[channel] = state
     end
-    
-    local status = message[1]
-    local msg_type = get_message_type(status)
-    local note = message[2]
-    local velocity = message[3]
-    
-    if msg_type == NOTE_ON and velocity > 0 then
-        -- Note on: add to held notes
-        add_note(note)
-        
-        -- Generate arpeggio pattern (up)
-        if #held_notes > 0 then
-            arp_index = (arp_index % #held_notes) + 1
-            local arp_note = held_notes[arp_index]
-            return {{status, arp_note, velocity}}  -- Return single message in array
-        end
-        
-        return {}  -- Filter original note (empty array)
-        
-    elseif msg_type == NOTE_OFF or (msg_type == NOTE_ON and velocity == 0) then
-        -- Note off: remove from held notes
-        remove_note(note)
-        
-        -- Reset arp index if no notes held
-        if #held_notes == 0 then
-            arp_index = 0
-        end
-        
-        return {}  -- Filter note-off messages (empty array)
+
+    if kind == NOTE_ON and velocity > 0 then
+        state.held[note] = (state.held[note] or 0) + 1
+        local notes = {}
+        for held_note in pairs(state.held) do table.insert(notes, held_note) end
+        table.sort(notes)
+        state.index = (state.index % #notes) + 1
+        local played = notes[state.index]
+        state.played[note] = state.played[note] or {}
+        table.insert(state.played[note], played)
+        local already_sounding = state.sounding[played] ~= nil
+        state.sounding[played] = (state.sounding[played] or 0) + 1
+        if already_sounding then return {} end
+        return {{status, played, velocity}}
     end
-    
-    -- Pass through other messages in array format
-    return {message}
+
+    local queue = state.played[note]
+    if not queue or #queue == 0 then return {} end
+    local played = table.remove(queue, 1)
+    if #queue == 0 then state.played[note] = nil end
+    state.held[note] = state.held[note] - 1
+    if state.held[note] == 0 then state.held[note] = nil end
+    if next(state.held) == nil then state.index = 0 end
+    state.sounding[played] = state.sounding[played] - 1
+    if state.sounding[played] == 0 then
+        state.sounding[played] = nil
+        return {{NOTE_OFF | channel, played, velocity}}
+    end
+    return {}
 end
 
-print("Arpeggiator loaded - plays held notes in sequence")
-print("Note: This is a simple demonstration. Real arpeggiators need clock sync.")
+print("Arpeggiator loaded - advances when a note is pressed")

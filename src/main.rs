@@ -14,7 +14,6 @@ use rosc::OscType;
 
 use once_cell::sync::OnceCell;
 
-use std::sync::mpsc::channel;
 use std::sync::Mutex;
 
 use std::ops::DerefMut;
@@ -24,6 +23,11 @@ use std::sync::Arc;
 
 use std::thread;
 
+fn midi_error<T>(error: String) -> T {
+    eprintln!("{error}");
+    std::process::exit(1);
+}
+
 struct MidiRoundTrip {
     midi_in: midi_io::MidiIn,
     midi_out: midi_io::MidiOut,
@@ -32,8 +36,8 @@ struct MidiRoundTrip {
 impl MidiRoundTrip {
     fn new(midi_in_port_index: usize, midi_out_port_index: usize) -> MidiRoundTrip {
         MidiRoundTrip {
-            midi_in: midi_io::MidiIn::new(midi_in_port_index),
-            midi_out: midi_io::MidiOut::new(midi_out_port_index),
+            midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
+            midi_out: midi_io::MidiOut::new(midi_out_port_index).unwrap_or_else(midi_error),
         }
     }
 
@@ -43,7 +47,7 @@ impl MidiRoundTrip {
                 self.midi_out.send_full(message);
             },
             (),
-        );
+        ).unwrap_or_else(midi_error);
     }
 }
 
@@ -54,7 +58,7 @@ struct MidiEcho {
 impl MidiEcho {
     fn new(midi_in_port_index: usize) -> MidiEcho {
         MidiEcho {
-            midi_in: midi_io::MidiIn::new(midi_in_port_index),
+            midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
         }
     }
 
@@ -66,7 +70,7 @@ impl MidiEcho {
                 message_index = message_index + 1;
             },
             (),
-        );
+        ).unwrap_or_else(midi_error);
     }
 }
 
@@ -100,15 +104,14 @@ impl OscToMidi {
         OscToMidi {
             osc_host_address: osc_host_address.to_string(),
             verbose: verbose,
-            midi_out: midi_io::MidiOut::new(midi_out_port_index),
+            midi_out: midi_io::MidiOut::new(midi_out_port_index).unwrap_or_else(midi_error),
             osc_path_address: osc_path_address.to_string(),
         }
     }
 
     fn osc_to_midi(osc_host_address: &str,running: Arc<AtomicBool>) {
-        let (send, _recv) = channel::<u32>();
         let callback = || OscToMidi::forward_osc_packet_to_midi;
-        osc_io::OscServer::new(osc_host_address, callback()).listen_with_interrupt(&send,running);
+        osc_io::OscServer::new(osc_host_address, callback()).listen_with_interrupt(running);
     }
 
     fn send_midi_message(message: &[u8]) {
@@ -149,43 +152,13 @@ impl OscToMidi {
                 let path_address = OscToMidi::osc_path_address();
 
                 if msg.addr.as_str() == path_address {
-                    let mut midi_data = vec![];
                     if OscToMidi::verbose() {
                         println!("OSC msg received: {:?}", msg);
                     }
-
-                    for osc_arg in msg.args {
-                        match osc_arg.int() {
-                            Some(v) => {
-                                let number: i32 = v;
-                                if number >= 0 && number < 256 {
-                                    midi_data.push(number as u8)
-                                } else {
-                                    if OscToMidi::verbose() {
-                                        println!(
-                                            "Ignored number not fitting in byte: {:?}",
-                                            number
-                                        );
-                                    }
-                                }
-                            }
-                            _ => {
-                                if OscToMidi::verbose() {
-                                    println!("Ignored unsupported OSC type");
-                                }
-                            }
-                        }
-                    }
-
-                    if midi_data.len() > 0 {
-                        //Max 1000 bytes!
-                        let mut message: [u8; 1000] = [0 as u8; 1000];
-                        let mut index = 0;
-                        for x in &midi_data {
-                            message[index] = *x;
-                            index = index + 1;
-                        }
-                        OscToMidi::send_midi_message(&message[0..midi_data.len()]);
+                    match osc_midi_bytes(&msg.args) {
+                        Some(midi_data) => OscToMidi::send_midi_message(&midi_data),
+                        None if OscToMidi::verbose() => eprintln!("Ignored invalid MIDI byte arguments"),
+                        None => {}
                     }
                 } else {
                     if OscToMidi::verbose() {
@@ -199,6 +172,30 @@ impl OscToMidi {
             }
         }
         return 0;
+    }
+}
+
+fn osc_midi_bytes(args: &[OscType]) -> Option<Vec<u8>> {
+    if args.is_empty() {
+        return None;
+    }
+    args.iter().map(|arg| match arg {
+        OscType::Int(value) => u8::try_from(*value).ok(),
+        _ => None,
+    }).collect()
+}
+
+#[cfg(test)]
+mod osc_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_messages_as_a_unit() {
+        assert_eq!(osc_midi_bytes(&[OscType::Int(0), OscType::Int(255)]), Some(vec![0, 255]));
+        assert_eq!(osc_midi_bytes(&[]), None);
+        assert_eq!(osc_midi_bytes(&[OscType::Int(144), OscType::Int(256)]), None);
+        assert_eq!(osc_midi_bytes(&[OscType::Int(-1)]), None);
+        assert_eq!(osc_midi_bytes(&[OscType::Int(144), OscType::Float(1.0)]), None);
     }
 }
 
@@ -219,7 +216,7 @@ impl MidiToOsc {
         MidiToOsc {
             osc_sender: osc_io::OscSender::new(osc_host_address.to_string()),
             verbose: verbose,
-            midi_in: midi_io::MidiIn::new(midi_in_port_index),
+            midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
             osc_path_address: osc_path_address.to_string(),
         }
     }
@@ -241,7 +238,7 @@ impl MidiToOsc {
                     .send(self.osc_path_address.to_string(), osc_args);
             },
             (),
-        );
+        ).unwrap_or_else(midi_error);
     }
 }
 
@@ -260,8 +257,8 @@ impl LuaMidiProcessor {
         verbose: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(LuaMidiProcessor {
-            midi_in: midi_io::MidiIn::new(midi_in_port_index),
-            midi_out: midi_io::MidiOut::new(midi_out_port_index),
+            midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
+            midi_out: midi_io::MidiOut::new(midi_out_port_index).unwrap_or_else(midi_error),
             lua_processor: lua_processor::LuaProcessor::new(lua_script_path)?,
             verbose,
         })
@@ -300,7 +297,7 @@ impl LuaMidiProcessor {
                 }
             },
             (),
-        );
+        ).unwrap_or_else(midi_error);
     }
 }
 
@@ -632,8 +629,7 @@ fn main() {
             mdns.run_with_interrupt(mdns_running).unwrap();
         });
 
-        let (send, _recv) = channel::<u32>();
-        osc_io::OscServer::new(addr, osc_io::OscServer::echo_osc_packet).listen_with_interrupt(&send, running);
+        osc_io::OscServer::new(addr, osc_io::OscServer::echo_osc_packet).listen_with_interrupt(running);
     }
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_roundtrip_latency") {
