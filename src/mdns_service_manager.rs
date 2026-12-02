@@ -3,10 +3,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A simple wrapper for mDNS service registration
 pub struct MdnsService {
     daemon: Arc<ServiceDaemon>,
     service_fullname: Option<String>,
+    daemon_shutdown: bool,
 }
 
 impl MdnsService {
@@ -16,6 +19,7 @@ impl MdnsService {
         Ok(Self {
             daemon: Arc::new(daemon),
             service_fullname: None,
+            daemon_shutdown: false,
         })
     }
 
@@ -74,15 +78,10 @@ impl MdnsService {
 
     /// Unregister the currently registered service
     pub fn unregister(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(fullname) = &self.service_fullname {
-            let receiver = self.daemon.unregister(fullname)?;
-            
-            // Wait for unregistration to complete
-            while let Ok(_event) = receiver.recv() {
-                // Process events until channel closes
-            }
-            
-            self.service_fullname = None;
+        if let Some(fullname) = self.service_fullname.take() {
+            let receiver = self.daemon.unregister(&fullname)?;
+            // The daemon returns exactly one status. Do not wait for channel closure.
+            receiver.recv_timeout(CLEANUP_TIMEOUT)?;
         }
         Ok(())
     }
@@ -118,12 +117,24 @@ impl MdnsService {
             }
         }
         
-        // Unregister the service when stopping
-        self.unregister()?;
+        // Try both operations even if unregister fails.
+        let unregister_result = self.unregister();
+        let shutdown_result = self.shutdown();
+        unregister_result?;
+        shutdown_result?;
 
         #[cfg(debug_assertions)]
         println!("mDNS service unregistered gracefully");
         
+        Ok(())
+    }
+
+    /// Stop the daemon and wait a bounded time for acknowledgement.
+    fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.daemon_shutdown {
+            self.daemon_shutdown = true;
+            self.daemon.shutdown()?.recv_timeout(CLEANUP_TIMEOUT)?;
+        }
         Ok(())
     }
 
@@ -133,6 +144,7 @@ impl Drop for MdnsService {
     fn drop(&mut self) {
         // Attempt to unregister on drop
         let _ = self.unregister();
+        let _ = self.shutdown();
     }
 }
 
@@ -151,14 +163,21 @@ mod tests {
         // Register a simple HTTP service
         mdns.register("my-web-server", "_http._tcp", 8080).unwrap();
         
-        // Simulate interrupt after 2 seconds
+        // Simulate an interrupt while the monitor is waiting.
         let running_clone = running.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(2));
+        let interrupt = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
             running_clone.store(false, Ordering::SeqCst);
         });
-        
-        // This should stop when running becomes false
+
+        let start = std::time::Instant::now();
         mdns.run_with_interrupt(running).unwrap();
+        interrupt.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(mdns.service_fullname.is_none());
+        assert!(mdns.daemon_shutdown);
+        // Repeated cleanup should be a no-op.
+        mdns.unregister().unwrap();
+        mdns.shutdown().unwrap();
     }
 }
