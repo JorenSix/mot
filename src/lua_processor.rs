@@ -64,7 +64,7 @@ fn invalid_result() -> LuaError {
     )
 }
 
-fn dense_values(table: LuaTable<'_>) -> LuaResult<Vec<LuaValue<'_>>> {
+fn dense_values(table: LuaTable) -> LuaResult<Vec<LuaValue>> {
     let mut entries = Vec::new();
     for pair in table.pairs::<LuaValue, LuaValue>() {
         let (key, value) = pair?;
@@ -80,7 +80,7 @@ fn dense_values(table: LuaTable<'_>) -> LuaResult<Vec<LuaValue<'_>>> {
     Ok(entries.into_iter().map(|(_, value)| value).collect())
 }
 
-fn midi_bytes(values: Vec<LuaValue<'_>>) -> LuaResult<Vec<u8>> {
+fn midi_bytes(values: Vec<LuaValue>) -> LuaResult<Vec<u8>> {
     values.into_iter().map(|value| match value {
         LuaValue::Integer(n) if (0..=255).contains(&n) => Ok(n as u8),
         LuaValue::Number(n) if n.fract() == 0.0 && (0.0..=255.0).contains(&n) => Ok(n as u8),
@@ -92,6 +92,22 @@ fn midi_bytes(values: Vec<LuaValue<'_>>) -> LuaResult<Vec<u8>> {
 #[cfg(test)]
 mod baseline_tests {
     use super::*;
+
+    #[test]
+    fn bundled_scripts_load_and_process_midi_under_lua_54() {
+        for name in [
+            "arpeggiator.lua", "cc_to_pitch_bend.lua", "channel_router.lua",
+            "chord_generator.lua", "example_processor.lua", "passthrough.lua",
+            "test.lua", "velocity_filter.lua",
+        ] {
+            let path = format!("scripts/{name}");
+            let processor = LuaProcessor::new(&path).unwrap();
+            assert_eq!(processor.lua.globals().get::<String>("_VERSION").unwrap(), "Lua 5.4");
+            for message in [&[0x90, 60, 100][..], &[0x80, 60, 0], &[0xb0, 80, 64]] {
+                processor.process_message(message).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn passthrough_preserves_midi_message() {
