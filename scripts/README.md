@@ -1,250 +1,61 @@
-# Lua MIDI Processor
+# Lua MIDI processor
 
-Process MIDI messages in real-time using Lua scripts!
+The `midi_processor` command passes incoming MIDI messages through a Lua 5.4 script and sends the results to a MIDI output. Run these examples from the repository root:
 
-```
-┌─────────────────┐
-│  MIDI Input     │
-│  Device/Port    │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  MidiIn         │
-│  .listen()      │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Lua Processor  │
-│  process_midi() │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  MidiOut        │
-│  .send_full()   │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  MIDI Output    │
-│  Device/Port    │
-└─────────────────┘
+```sh
+cargo build --locked --release
+./target/release/mot midi_processor -l
+./target/release/mot midi_processor --script scripts/passthrough.lua -v 0 1
 ```
 
+Choose the indices shown by `-l`. Both indices are positional and default to 0. Index `6666` creates a virtual port on Unix only. The script option is required except when listing devices.
 
-## Quick Start
+```text
+mot midi_processor [OPTIONS] [midi_input_index] [midi_output_index]
 
-1. Build the application:
-   ```bash
-   cargo build --release
-   ```
-
-2. List available MIDI devices:
-   ```bash
-   mot midi_processor -l
-   ```
-
-3. Run with a Lua script:
-   ```bash
-   mot midi_processor \
-     --midi_input_index 0 \
-     --midi_output_index 6666 \
-     --script example_processor.lua \
-     -v
-   ```
-
-## Usage
-
-```bash
-mot midi_processor [OPTIONS] --script <SCRIPT>
+Options:
+  -s, --script <script>  Path to the Lua script
+  -v                     Print each input and output message
+  -l                     List MIDI input and output ports
 ```
 
-### Options
+Press Enter in an interactive terminal or Ctrl+C to stop the processor.
 
-- `-s, --script <SCRIPT>` - Path to the Lua script file (required)
-- `--midi_input_index <INDEX>` - MIDI input device index (default: 0)
-- `--midi_output_index <INDEX>` - MIDI output device index (default: 0)
-- `-v` - Verbose mode (print debug information)
-- `-l` - List available MIDI devices
+## Script contract
 
-### Special Device Indices
+A script must define `process_midi(message)`. It receives a one-based table containing the complete MIDI message as bytes. Messages have varying lengths, so check the length before accessing data bytes. For channel voice messages, the high nibble of the first byte identifies the message type and the low nibble identifies the channel. System messages have different status semantics.
 
-- `6666` - Creates a virtual MIDI port named "mot virtual port" (Unix only)
+Return one of the following:
 
-## Writing Lua Scripts
+- `nil` or `{}` to filter the message.
+- A dense byte table such as `{0x90, 60, 100}` or the original `message` to send one message.
+- A dense array of byte tables such as `{{0x90, 60, 100}, {0x90, 64, 100}}` to send multiple messages in order.
 
-Your Lua script must define a `process_midi` function that:
-- Takes a table of bytes (the MIDI message)
-- Returns an **array of messages** (can be empty, single, or multiple messages)
-
-### Return Format
-
-- `{}` - Empty array - filters/blocks the message
-- `{{message}}` - Array with single message - processes one message
-- `{{msg1}, {msg2}, ...}` - Array of multiple messages - generates multiple MIDI messages from one input
-
-This allows powerful features like:
-- Chord generation (1 note → 3+ notes)
-- Arpeggiation (1 note → sequence of notes)
-- Message splitting or duplication
-
-### Basic Template
+Tables use consecutive integer keys starting at 1. Output bytes must be integers in the range 0–255. Invalid results and script errors are reported and that input produces no output.
 
 ```lua
 function process_midi(message)
-    -- Your processing logic here
-    
-    -- Pass through unchanged
-    return {message}
-    
-    -- Or filter the message
-    -- return {}
-    
-    -- Or return multiple messages
-    -- return {{message1}, {message2}, {message3}}
+    return message
 end
 ```
 
-### MIDI Message Structure
+## Examples
 
-MIDI messages are tables of bytes:
-
-- `message[1]` - Status byte (message type + channel)
-- `message[2]` - First data byte (e.g., note number)
-- `message[3]` - Second data byte (e.g., velocity)
-
-The status byte contains:
-- Upper 4 bits: Message type (0x80 = Note Off, 0x90 = Note On, etc.)
-- Lower 4 bits: MIDI channel (0-15)
-
-### Examples
-
-#### 1. Passthrough (no processing)
-```lua
-function process_midi(message)
-    return {message}  -- Return array with single message
-end
+```sh
+./target/release/mot midi_processor --script scripts/passthrough.lua 0 1
+./target/release/mot midi_processor --script scripts/example_processor.lua -v 0 1
+./target/release/mot midi_processor --script scripts/velocity_filter.lua 0 1
+./target/release/mot midi_processor --script scripts/channel_router.lua 0 1
+./target/release/mot midi_processor --script scripts/chord_generator.lua 0 1
 ```
 
-#### 2. Transpose notes up by one octave
-```lua
-local NOTE_ON = 0x90
-local NOTE_OFF = 0x80
+On Unix, use `6666` as either positional index to create a virtual input or output. The included arpeggiator advances on incoming note-on events. It does not use a clock.
 
-function process_midi(message)
-    local status = message[1]
-    local msg_type = status & 0xF0
-    
-    if (msg_type == NOTE_ON or msg_type == NOTE_OFF) and #message >= 3 then
-        local note = message[2] + 12  -- Transpose up by 12 semitones
-        if note <= 127 then
-            return {{status, note, message[3]}}  -- Return array with single message
-        end
-    end
-    
-    return {message}
-end
-```
-
-#### 3. Filter messages by channel
-```lua
-function process_midi(message)
-    local channel = message[1] & 0x0F
-    
-    if channel == 0 then
-        return {message}  -- Pass only channel 0
-    else
-        return {}         -- Filter all other channels (empty array)
-    end
-end
-```
-
-#### 4. Generate chords (multiple messages from one)
-```lua
-local NOTE_ON = 0x90
-
-function process_midi(message)
-    local status = message[1]
-    local msg_type = status & 0xF0
-    
-    if msg_type == NOTE_ON and #message >= 3 then
-        local root = message[2]
-        local velocity = message[3]
-        
-        -- Generate major triad: root, major 3rd, perfect 5th
-        return {
-            {status, root, velocity},
-            {status, root + 4, velocity},
-            {status, root + 7, velocity}
-        }
-    end
-    
-    return {message}
-end
-```
-
-#### 5. Velocity scaling
-```lua
-local NOTE_ON = 0x90
-
-## Building and Running
-
-### Build
-```bash
-cd /Users/jansix/Projects/mot
-cargo build --release
-```
-
-### Run with examples
-```bash
-# List MIDI devices
-mot midi_processor -l
-
-# Basic passthrough
-mot midi_processor \
-  --midi_input_index 0 \
-  --midi_output_index 0 \
-  --script passthrough.lua
-
-# Transpose with virtual output port
-mot midi_processor \
-  --midi_input_index 0 \
-  --midi_output_index 6666 \
-  --script example_processor.lua \
-  -v
-
-# Filter by velocity
-mot midi_processor \
-  --midi_input_index 0 \
-  --midi_output_index 0 \
-  --script velocity_filter.lua
-
-# Route channels
-mot midi_processor \
-  --midi_input_index 0 \
-  --midi_output_index 0 \
-  --script channel_router.lua
-```
+For custom scripts, use Lua 5.4 syntax. Ensure generated note-on messages receive matching note-offs, including note-on messages with zero velocity, and preserve system messages when filtering channels.
 
 ## Troubleshooting
 
-### Script not loading
-- Check that the file path is correct
-- Ensure the script has `process_midi` function defined
-- Check syntax with `lua script.lua` first
-
-### No MIDI output
-- Verify output device index with `-l` flag
-- Check that script returns a message (not nil)
-- Use `-v` flag to see what's happening
-
-### Performance issues
-- Keep Lua functions simple and fast
-- Avoid heavy computations in the message handler
-- Consider filtering early to reduce processing
-
-## Contributing
-
-Feel free to share your Lua MIDI processing scripts!
+- Run `mot midi_processor -l` and select the intended input and output indices.
+- Check the script path relative to the current working directory and ensure it defines `process_midi`.
+- Use `-v` to inspect input and output. Script errors are printed to standard error.
+- Keep the callback fast to avoid delaying incoming MIDI.

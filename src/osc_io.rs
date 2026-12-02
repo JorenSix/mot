@@ -6,8 +6,6 @@ use std::net::UdpSocket;
 use std::net::SocketAddrV4;
 use std::str::FromStr;
 
-use rand::Rng; // 0.8.0
-
 use rosc::OscPacket;
 use rosc::OscMessage;
 use rosc::encoder;
@@ -19,72 +17,49 @@ pub struct OscSender {
 }
 
 impl OscSender {
-    pub fn new(osc_target_address: String) -> OscSender {
-        let num = rand::thread_rng().gen_range(12000..13000);
-        let sock = UdpSocket::bind("0.0.0.0:".to_owned() + &num.to_string()).unwrap();
-        let to_addr = SocketAddrV4::from_str(&osc_target_address).unwrap();
-        OscSender {
-            sock: sock,
-            to_addr: to_addr
-        }
+    pub fn new(osc_target_address: String) -> Result<OscSender, String> {
+        let to_addr = SocketAddrV4::from_str(&osc_target_address)
+            .map_err(|error| format!("Invalid OSC destination {osc_target_address}: {error}"))?;
+        let sock = UdpSocket::bind("0.0.0.0:0")
+            .map_err(|error| format!("Could not bind OSC sender socket: {error}"))?;
+        Ok(OscSender { sock, to_addr })
     }
 
-    pub fn send(&self, addr: String, osc_args: Vec<OscType>) {
+    pub fn send(&self, addr: String, osc_args: Vec<OscType>) -> Result<(), String> {
         let msg_buf = encoder::encode(&OscPacket::Message(OscMessage {
-            addr: addr,
+            addr,
             args: osc_args,
-        })).unwrap();
-        self.sock.send_to(&msg_buf, self.to_addr).unwrap();
+        })).map_err(|error| format!("Could not encode OSC message: {error}"))?;
+        self.sock.send_to(&msg_buf, self.to_addr)
+            .map_err(|error| format!("Could not send OSC message to {}: {error}", self.to_addr))?;
+        Ok(())
     }
 }
 
 pub struct OscServer {
-    sock_addr: String,
     packet_handler: fn(OscPacket) -> u32,
     pub last_returned: u32,
     pub is_listening: bool,
 }
 
 impl OscServer {
-    pub fn new(sock_addr: &str, packet_handler: fn(OscPacket) -> u32) -> OscServer {
+    pub fn new(packet_handler: fn(OscPacket) -> u32) -> OscServer {
         OscServer {
-            sock_addr: sock_addr.to_string(),
             packet_handler: packet_handler,
             last_returned: 0,
             is_listening: false,
         }
     }
 
-    // New method that accepts a running flag
-    pub fn listen_with_interrupt(&mut self, running: Arc<AtomicBool>) -> u32 {
-        self.listen_and_stop_with_interrupt(-1, running)
-    }
-
-    // Modified method that checks the running flag
-    pub fn listen_and_stop_with_interrupt(
-        &mut self, 
-        max_nr_of_messages: i32, 
-        running: Arc<AtomicBool>
-    ) -> u32 {
-        let addr = match SocketAddrV4::from_str(&self.sock_addr.to_string()) {
-            Ok(addr) => addr,
-            Err(_) => panic!("Invalid OSC ip address addr"),
-        };
-
-        let sock = UdpSocket::bind(addr).unwrap();
-        
-        println!("Listening to {}", addr);
-        self.listen_on_socket(sock, max_nr_of_messages, running)
-    }
-
-    fn listen_on_socket(
+    pub fn listen_on_socket(
         &mut self,
         sock: UdpSocket,
         max_nr_of_messages: i32,
         running: Arc<AtomicBool>,
-    ) -> u32 {
+    ) -> Result<u32, String> {
+        sock.set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|error| format!("Could not configure OSC listener: {error}"))?;
         self.is_listening = true;
-        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
 
         // A full-size buffer accepts the maximum IPv4 UDP payload (65,507 bytes).
         // Unlike an MTU-sized buffer, it cannot silently truncate a valid datagram.
@@ -123,8 +98,8 @@ impl OscServer {
                             continue;
                         }
                         _ => {
-                            println!("Error receiving from socket: {}", e);
-                            break;
+                            self.is_listening = false;
+                            return Err(format!("Error receiving OSC packet: {e}"));
                         }
                     }
                 }
@@ -133,7 +108,7 @@ impl OscServer {
 
         self.is_listening = false;
         println!("OSC Server stopped gracefully");
-        return_value
+        Ok(return_value)
     }
 
     pub fn echo_osc_packet(packet: OscPacket) -> u32 {
@@ -162,11 +137,30 @@ mod baseline_tests {
     use std::thread;
 
     #[test]
+    fn osc_sender_binds_available_ephemeral_ports() {
+        let senders: Vec<_> = (0..64)
+            .map(|_| OscSender::new("127.0.0.1:1234".into()).unwrap())
+            .collect();
+        let ports: std::collections::HashSet<_> = senders.iter()
+            .map(|sender| sender.sock.local_addr().unwrap().port())
+            .collect();
+        assert_eq!(ports.len(), senders.len());
+        assert!(!ports.contains(&0));
+    }
+
+    #[test]
+    fn osc_sender_reports_invalid_destination_and_send_failure() {
+        assert!(OscSender::new("invalid".into()).err().unwrap().contains("Invalid OSC destination"));
+        let sender = OscSender::new("127.0.0.1:0".into()).unwrap();
+        assert!(sender.send("/test".into(), vec![]).unwrap_err().contains("Could not send OSC message"));
+    }
+
+    #[test]
     fn osc_sender_sends_a_decodable_message() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let sender = OscSender::new(receiver.local_addr().unwrap().to_string());
-        sender.send("/test".into(), vec![OscType::Int(42)]);
+        let sender = OscSender::new(receiver.local_addr().unwrap().to_string()).unwrap();
+        sender.send("/test".into(), vec![OscType::Int(42)]).unwrap();
         let mut buf = [0; 1536];
         let (size, _) = receiver.recv_from(&mut buf).unwrap();
         let (_, packet) = rosc::decoder::decode_udp(&buf[..size]).unwrap();
@@ -192,7 +186,7 @@ mod baseline_tests {
         let address = socket.local_addr().unwrap();
         let running = Arc::new(AtomicBool::new(true));
         let thread = thread::spawn(move || {
-            OscServer::new(&address.to_string(), handler).listen_on_socket(socket, 1, running)
+            OscServer::new(handler).listen_on_socket(socket, 1, running)
         });
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let bytes = encoder::encode(&OscPacket::Message(OscMessage {
@@ -200,7 +194,7 @@ mod baseline_tests {
             args: vec![],
         })).unwrap();
         sender.send_to(&bytes, address).unwrap();
-        assert_eq!(thread.join().unwrap(), 42);
+        assert_eq!(thread.join().unwrap().unwrap(), 42);
     }
 
     #[test]
@@ -209,11 +203,11 @@ mod baseline_tests {
         let running = Arc::new(AtomicBool::new(true));
         let server_running = running.clone();
         let thread = thread::spawn(move || {
-            OscServer::new("127.0.0.1:0", |_| 0)
+            OscServer::new(|_| 0)
                 .listen_on_socket(socket, -1, server_running)
         });
         running.store(false, Ordering::SeqCst);
-        assert_eq!(thread.join().unwrap(), 0);
+        assert_eq!(thread.join().unwrap().unwrap(), 0);
     }
 
     #[test]
@@ -234,7 +228,7 @@ mod baseline_tests {
         let server_running = running.clone();
         let (done_tx, done_rx) = channel();
         let thread = thread::spawn(move || {
-            let result = OscServer::new(&address.to_string(), handler)
+            let result = OscServer::new(handler)
                 .listen_on_socket(socket, 1, server_running);
             done_tx.send(result).unwrap();
         });
@@ -258,6 +252,6 @@ mod baseline_tests {
         let result = done_rx.recv_timeout(Duration::from_secs(3));
         running.store(false, Ordering::SeqCst);
         thread.join().unwrap();
-        assert_eq!(result.unwrap(), 42);
+        assert_eq!(result.unwrap().unwrap(), 42);
     }
 }

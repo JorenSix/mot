@@ -3,13 +3,26 @@ on: [push, pull_request]
 
 jobs:
   test:
-    name: cargo test --locked and build
-    runs-on: ubuntu-latest
+    name: Test and build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - run: cargo test --locked
       - run: cargo build --locked --release
+
+  audit:
+    name: Dependency advisory scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit

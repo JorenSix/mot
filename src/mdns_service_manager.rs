@@ -1,4 +1,5 @@
-use mdns_sd::{ServiceDaemon, ServiceInfo, DaemonEvent};
+use mdns_sd::{ServiceDaemon, ServiceInfo, DaemonEvent, IfKind};
+use std::net::{IpAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -28,18 +29,18 @@ impl MdnsService {
     /// # Arguments
     /// * `name` - The instance name of the service (e.g., "my-device")
     /// * `protocol` - The service protocol (e.g., "_http._tcp" or "_ssh._tcp")
-    /// * `port` - The port number the service is running on
+    /// * `address` - The actual bound IPv4 address and port
     /// 
     /// # Example
     /// ```
     /// let mut mdns = MdnsService::new()?;
-    /// mdns.register("my-device", "_http._tcp", 8080)?;
+    /// mdns.register("my-device", "_http._tcp", "0.0.0.0:8080".parse()?)?;
     /// ```
     pub fn register(
         &mut self,
         name: &str,
         protocol: &str,
-        port: u16,
+        address: SocketAddrV4,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Format the service type with .local. suffix
         let service_type = if protocol.ends_with(".local.") {
@@ -55,17 +56,7 @@ impl MdnsService {
             .to_string();
         let service_hostname = format!("{}.local.", hostname);
 
-        // Create service info with auto-discovered addresses
-        let properties: [(&str, &str); 0] = [];
-        let service_info = ServiceInfo::new(
-            &service_type,
-            name,
-            &service_hostname,
-            "", // Empty string for auto-discovery
-            port,
-            &properties[..],
-        )?
-        .enable_addr_auto();
+        let service_info = make_service_info(name, &service_type, &service_hostname, address)?;
 
         // Store the fullname for potential unregistration
         self.service_fullname = Some(service_info.get_fullname().to_string());
@@ -140,6 +131,37 @@ impl MdnsService {
 
 }
 
+fn make_service_info(
+    name: &str,
+    service_type: &str,
+    service_hostname: &str,
+    address: SocketAddrV4,
+) -> Result<ServiceInfo, Box<dyn std::error::Error>> {
+    let properties: [(&str, &str); 0] = [];
+    let bind_ip = *address.ip();
+    let host_ips = if bind_ip.is_unspecified() {
+        String::new()
+    } else {
+        bind_ip.to_string()
+    };
+    let mut service_info = ServiceInfo::new(
+        service_type,
+        name,
+        service_hostname,
+        host_ips.as_str(),
+        address.port(),
+        &properties[..],
+    )?;
+    if bind_ip.is_unspecified() {
+        service_info = service_info.enable_addr_auto();
+        service_info.set_interfaces(vec![IfKind::IPv4]);
+    } else {
+        service_info.set_interfaces(vec![IfKind::Addr(IpAddr::V4(bind_ip))]);
+    }
+
+    Ok(service_info)
+}
+
 impl Drop for MdnsService {
     fn drop(&mut self) {
         // Attempt to unregister on drop
@@ -156,12 +178,30 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn advertised_address_and_port_follow_listener_binding() {
+        let specific = make_service_info(
+            "test", "_osc._udp.local.", "test.local.",
+            "127.0.0.1:1234".parse().unwrap(),
+        ).unwrap();
+        assert_eq!(specific.get_port(), 1234);
+        assert!(specific.get_addresses().contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!specific.is_addr_auto());
+
+        let wildcard = make_service_info(
+            "test", "_osc._udp.local.", "test.local.",
+            "0.0.0.0:5678".parse().unwrap(),
+        ).unwrap();
+        assert_eq!(wildcard.get_port(), 5678);
+        assert!(wildcard.is_addr_auto());
+    }
+
+    #[test]
     fn test_interrupt_registration() {
         let mut mdns = MdnsService::new().unwrap();
         let running = Arc::new(AtomicBool::new(true));
         
         // Register a simple HTTP service
-        mdns.register("my-web-server", "_http._tcp", 8080).unwrap();
+        mdns.register("my-web-server", "_http._tcp", SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 8080)).unwrap();
         
         // Simulate an interrupt while the monitor is waiting.
         let running_clone = running.clone();
