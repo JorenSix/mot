@@ -6,7 +6,7 @@ mod lua_processor;
 use clap::{Arg, Command};
 use osc_io::OscSender;
 use std::io::{self, BufRead};
-use std::net::SocketAddrV4;
+use std::net::{SocketAddrV4, UdpSocket};
 use std::str::FromStr;
 
 use rosc::OscPacket;
@@ -28,6 +28,25 @@ fn midi_error<T>(error: String) -> T {
     std::process::exit(1);
 }
 
+// MIDI callbacks run on a backend thread. Report a send failure on the main
+// thread after the listener has stopped and released its connection.
+fn record_callback_error(
+    result: Result<(), String>,
+    failure: &Mutex<Option<String>>,
+    running: &AtomicBool,
+) {
+    if let Err(error) = result {
+        *failure.lock().unwrap() = Some(error);
+        running.store(false, Ordering::SeqCst);
+    }
+}
+
+fn check_callback_error(failure: &Mutex<Option<String>>) {
+    if let Some(error) = failure.lock().unwrap().take() {
+        midi_error::<()>(error);
+    }
+}
+
 struct MidiRoundTrip {
     midi_in: midi_io::MidiIn,
     midi_out: midi_io::MidiOut,
@@ -42,13 +61,19 @@ impl MidiRoundTrip {
     }
 
     fn respond_to_midi(mut self, running: Arc<AtomicBool>) {
+        let failure = Arc::new(Mutex::new(None));
+        let callback_failure = failure.clone();
+        let callback_running = running.clone();
         self.midi_in.listen(
             move |_time_stamp, message, _| {
-                self.midi_out.send_full(message);
+                record_callback_error(
+                    self.midi_out.send_full(message), &callback_failure, &callback_running,
+                );
             },
             (),
             running,
         ).unwrap_or_else(midi_error);
+        check_callback_error(&failure);
     }
 }
 
@@ -111,12 +136,8 @@ impl OscToMidi {
         }
     }
 
-    fn osc_to_midi(osc_host_address: &str,running: Arc<AtomicBool>) {
-        let callback = || OscToMidi::forward_osc_packet_to_midi;
-        osc_io::OscServer::new(osc_host_address, callback()).listen_with_interrupt(running);
-    }
 
-    fn send_midi_message(message: &[u8]) {
+    fn send_midi_message(message: &[u8]) -> Result<(), String> {
         INSTANCE
             .get()
             .expect("OSC to MIDI not initialized")
@@ -124,7 +145,7 @@ impl OscToMidi {
             .unwrap()
             .deref_mut()
             .midi_out
-            .send_full(message);
+            .send_full(message)
     }
 
     fn osc_path_address() -> String {
@@ -158,7 +179,12 @@ impl OscToMidi {
                         println!("OSC msg received: {:?}", msg);
                     }
                     match osc_midi_bytes(&msg.args) {
-                        Some(midi_data) => OscToMidi::send_midi_message(&midi_data),
+                        Some(midi_data) => {
+                            if let Err(error) = OscToMidi::send_midi_message(&midi_data) {
+                                eprintln!("{error}");
+                                return 1;
+                            }
+                        }
                         None if OscToMidi::verbose() => eprintln!("Ignored invalid MIDI byte arguments"),
                         None => {}
                     }
@@ -216,7 +242,7 @@ impl MidiToOsc {
         osc_path_address: &str,
     ) -> MidiToOsc {
         MidiToOsc {
-            osc_sender: osc_io::OscSender::new(osc_host_address.to_string()),
+            osc_sender: osc_io::OscSender::new(osc_host_address.to_string()).unwrap_or_else(midi_error),
             verbose: verbose,
             midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
             osc_path_address: osc_path_address.to_string(),
@@ -225,6 +251,9 @@ impl MidiToOsc {
 
     fn midi_to_osc(self, running: Arc<AtomicBool>) {
         let mut message_index = 0;
+        let failure = Arc::new(Mutex::new(None));
+        let callback_failure = failure.clone();
+        let callback_running = running.clone();
 
         self.midi_in.listen(
             move |time_stamp, message, _| {
@@ -236,12 +265,16 @@ impl MidiToOsc {
                     .iter()
                     .map(|&x| OscType::Int(x.into()))
                     .collect::<Vec<_>>();
-                self.osc_sender
-                    .send(self.osc_path_address.to_string(), osc_args);
+                record_callback_error(
+                    self.osc_sender.send(self.osc_path_address.to_string(), osc_args),
+                    &callback_failure,
+                    &callback_running,
+                );
             },
             (),
             running,
         ).unwrap_or_else(midi_error);
+        check_callback_error(&failure);
     }
 }
 
@@ -256,20 +289,23 @@ impl LuaMidiProcessor {
     fn new(
         midi_in_port_index: usize,
         midi_out_port_index: usize,
-        lua_script_path: &str,
+        lua_processor: lua_processor::LuaProcessor,
         verbose: bool,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Ok(LuaMidiProcessor {
+    ) -> Self {
+        LuaMidiProcessor {
             midi_in: midi_io::MidiIn::new(midi_in_port_index).unwrap_or_else(midi_error),
             midi_out: midi_io::MidiOut::new(midi_out_port_index).unwrap_or_else(midi_error),
-            lua_processor: lua_processor::LuaProcessor::new(lua_script_path)?,
+            lua_processor,
             verbose,
-        })
+        }
     }
 
     fn process_midi(mut self, running: Arc<AtomicBool>) {
         let mut message_count = 0;
-        
+        let failure = Arc::new(Mutex::new(None));
+        let callback_failure = failure.clone();
+        let callback_running = running.clone();
+
         self.midi_in.listen(
             move |_timestamp, message, _| {
                 message_count += 1;
@@ -290,7 +326,12 @@ impl LuaMidiProcessor {
                                 if self.verbose {
                                     println!("Sending processed message: {:?}", processed_message);
                                 }
-                                self.midi_out.send_full(&processed_message);
+                                let result = self.midi_out.send_full(&processed_message);
+                                let failed = result.is_err();
+                                record_callback_error(result, &callback_failure, &callback_running);
+                                if failed {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -302,6 +343,7 @@ impl LuaMidiProcessor {
             (),
             running,
         ).unwrap_or_else(midi_error);
+        check_callback_error(&failure);
     }
 }
 
@@ -325,7 +367,7 @@ fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBoo
         }
     });
 
-    let osc_sender = OscSender::new(osc_target_host_address.to_string());
+    let osc_sender = OscSender::new(osc_target_host_address.to_string()).unwrap_or_else(midi_error);
     while running.load(Ordering::SeqCst) {
         let line = match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(Ok(line)) => line,
@@ -378,7 +420,7 @@ fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBoo
             }
         }
 
-        osc_sender.send(osc_method.to_string(), osc_args.clone());
+        osc_sender.send(osc_method.to_string(), osc_args.clone()).unwrap_or_else(midi_error);
 
         if verbose {
             print!(
@@ -386,6 +428,52 @@ fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBoo
                 osc_target_host_address, osc_args
             );
         }
+    }
+}
+
+fn listen_osc(address: &str, service_name: &str, handler: fn(OscPacket) -> u32, running: Arc<AtomicBool>) {
+    let socket = UdpSocket::bind(address).unwrap_or_else(|error| {
+        eprintln!("Could not bind OSC listener {address}: {error}");
+        std::process::exit(1);
+    });
+    let bound_address = match socket.local_addr() {
+        Ok(std::net::SocketAddr::V4(address)) => address,
+        Ok(_) => unreachable!("OSC addresses are validated as IPv4"),
+        Err(error) => {
+            eprintln!("Could not determine OSC listener address: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mdns_worker = match mdns_service_manager::MdnsService::new().and_then(|mut mdns| {
+        mdns.register(service_name, "_osc._udp", bound_address)?;
+        Ok(mdns)
+    }) {
+        Ok(mut mdns) => {
+            let mdns_running = running.clone();
+            Some(thread::spawn(move || {
+                if let Err(error) = mdns.run_with_interrupt(mdns_running) {
+                    eprintln!("mDNS worker failed: {error}");
+                }
+            }))
+        }
+        Err(error) => {
+            eprintln!("Could not advertise OSC listener via mDNS: {error}");
+            None
+        }
+    };
+
+    println!("Listening to {bound_address}");
+    let result = osc_io::OscServer::new(handler).listen_on_socket(socket, -1, running.clone());
+    running.store(false, Ordering::SeqCst);
+    if let Some(worker) = mdns_worker {
+        if worker.join().is_err() {
+            eprintln!("mDNS worker panicked");
+        }
+    }
+    match result {
+        Ok(0) => {}
+        Ok(_) => std::process::exit(1),
+        Err(error) => midi_error::<()>(error),
     }
 }
 
@@ -540,13 +628,13 @@ fn main() {
     if let Some(sub_matches) = matches.subcommand_matches("midi_echo") {
         if sub_matches.value_source("list") == Some(clap::parser::ValueSource::CommandLine) {
             println! {"Listing MIDI input devices:"}
-            midi_io::MidiIn::list_midi_input_ports();
+            midi_io::MidiIn::list_midi_input_ports().unwrap_or_else(midi_error);
         } else {
             let midi_input_index: usize = *sub_matches
                 .get_one("midi_input_index")
                 .expect("`midi_input_index` is required");
             //let midi_input_index = usize::from_str(sub_matches.value_of("midi_input_index").unwrap()).unwrap();
-            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index) {
+            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index).unwrap_or_else(midi_error) {
                 MidiEcho::new(midi_input_index).echo_midi(running.clone());
             }
         }
@@ -561,7 +649,7 @@ fn main() {
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_to_osc") {
         if sub_matches.value_source("list") == Some(clap::parser::ValueSource::CommandLine) {
-            midi_io::MidiIn::list_midi_input_ports();
+            midi_io::MidiIn::list_midi_input_ports().unwrap_or_else(midi_error);
         } else {
             let midi_input_index: usize = *sub_matches
                 .get_one("midi_input_index")
@@ -571,7 +659,7 @@ fn main() {
             let osc_target_host_address = sub_matches.get_one::<String>("host:port").unwrap();
             let osc_target_osc_address = sub_matches.get_one::<String>("osc_address").unwrap();
 
-            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index) {
+            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index).unwrap_or_else(midi_error) {
                 MidiToOsc::new(
                     osc_target_host_address,
                     midi_input_index,
@@ -585,7 +673,7 @@ fn main() {
 
     if let Some(sub_matches) = matches.subcommand_matches("osc_to_midi") {
         if sub_matches.value_source("list") == Some(clap::parser::ValueSource::CommandLine) {
-            midi_io::MidiOut::list_midi_output_ports();
+            midi_io::MidiOut::list_midi_output_ports().unwrap_or_else(midi_error);
         } else {
             let midi_output_index: usize = *sub_matches
                 .get_one("midi_output_index")
@@ -595,7 +683,7 @@ fn main() {
             let osc_host_address = sub_matches.get_one::<String>("host:port").unwrap();
             let osc_method_address = sub_matches.get_one::<String>("osc_address").unwrap();
 
-            if midi_io::MidiOut::check_midi_output_port_index(midi_output_index) {
+            if midi_io::MidiOut::check_midi_output_port_index(midi_output_index).unwrap_or_else(midi_error) {
                 let osc_to_midi = OscToMidi::new(
                     osc_host_address,
                     midi_output_index,
@@ -604,31 +692,12 @@ fn main() {
                 );
                 INSTANCE.set(Mutex::new(osc_to_midi)).unwrap();
 
-                // Register mDNS service to indicate that this is an OSC receiver
-                let mut mdns = mdns_service_manager::MdnsService::new().unwrap();
-
-                // Register a simple OSC service
-                let port = osc_host_address
-                    .split(':')
-                    .last()
-                    .unwrap_or("8080")
-                    .parse::<u16>()
-                    .unwrap_or(8080);
-                mdns.register("mot-osc-listener", "_osc._udp", port)
-                    .unwrap();
-
-                let mdns_running = running.clone();
-                let mdns_worker = thread::spawn(move || {
-                    if let Err(error) = mdns.run_with_interrupt(mdns_running) {
-                        eprintln!("mDNS worker failed: {error}");
-                    }
-                });
-
-                OscToMidi::osc_to_midi(osc_host_address,running.clone());
-                running.store(false, Ordering::SeqCst);
-                if mdns_worker.join().is_err() {
-                    eprintln!("mDNS worker panicked");
-                }
+                listen_osc(
+                    osc_host_address,
+                    "mot-osc-listener",
+                    OscToMidi::forward_osc_packet_to_midi,
+                    running.clone(),
+                );
             }
         }
     }
@@ -636,38 +705,18 @@ fn main() {
     if let Some(sub_matches) = matches.subcommand_matches("osc_echo") {
         let addr = sub_matches.get_one::<String>("host:port").unwrap();
         
-        // Register mDNS service to indicate that this is an OSC receiver
-        let mut mdns = mdns_service_manager::MdnsService::new().unwrap();
-
-        // Register a simple OSC service
-        let port = addr
-            .split(':')
-            .last()
-            .unwrap_or("8080")
-            .parse::<u16>()
-            .unwrap_or(8080);
-        mdns.register("mot-osc-echo", "_osc._udp", port)
-            .unwrap();
-
-        let mdns_running = running.clone();
-        let mdns_worker = thread::spawn(move || {
-            if let Err(error) = mdns.run_with_interrupt(mdns_running) {
-                eprintln!("mDNS worker failed: {error}");
-            }
-        });
-
-        osc_io::OscServer::new(addr, osc_io::OscServer::echo_osc_packet)
-            .listen_with_interrupt(running.clone());
-        running.store(false, Ordering::SeqCst);
-        if mdns_worker.join().is_err() {
-            eprintln!("mDNS worker panicked");
-        }
+        listen_osc(
+            addr,
+            "mot-osc-echo",
+            osc_io::OscServer::echo_osc_packet,
+            running.clone(),
+        );
     }
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_roundtrip_latency") {
         if sub_matches.value_source("list") == Some(clap::parser::ValueSource::CommandLine) {
-            midi_io::MidiIn::list_midi_input_ports();
-            midi_io::MidiOut::list_midi_output_ports();
+            midi_io::MidiIn::list_midi_input_ports().unwrap_or_else(midi_error);
+            midi_io::MidiOut::list_midi_output_ports().unwrap_or_else(midi_error);
         } else {
             let midi_input_index: usize = *sub_matches
                 .get_one("midi_input_index")
@@ -676,8 +725,8 @@ fn main() {
                 .get_one("midi_output_index")
                 .expect("`midi_output_index` is required");
             println! {"MIDI roundtrip latency application."}
-            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index)
-                && midi_io::MidiOut::check_midi_output_port_index(midi_output_index)
+            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index).unwrap_or_else(midi_error)
+                && midi_io::MidiOut::check_midi_output_port_index(midi_output_index).unwrap_or_else(midi_error)
             {
                 MidiRoundTrip::new(midi_input_index, midi_output_index).respond_to_midi(running.clone());
             }
@@ -686,8 +735,8 @@ fn main() {
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_processor") {
         if sub_matches.value_source("list") == Some(clap::parser::ValueSource::CommandLine) {
-            midi_io::MidiIn::list_midi_input_ports();
-            midi_io::MidiOut::list_midi_output_ports();
+            midi_io::MidiIn::list_midi_input_ports().unwrap_or_else(midi_error);
+            midi_io::MidiOut::list_midi_output_ports().unwrap_or_else(midi_error);
         } else {
             let midi_input_index: usize = *sub_matches
                 .get_one("midi_input_index")
@@ -702,18 +751,19 @@ fn main() {
             println!("MIDI Processor");
             println!("Loading Lua script: {}", script_path);
             
-            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index)
-                && midi_io::MidiOut::check_midi_output_port_index(midi_output_index)
+            let lua_processor = lua_processor::LuaProcessor::new(script_path).unwrap_or_else(|error| {
+                eprintln!("Error loading Lua script {}: {}", script_path, error);
+                std::process::exit(1);
+            });
+
+            if midi_io::MidiIn::check_midi_input_port_index(midi_input_index).unwrap_or_else(midi_error)
+                && midi_io::MidiOut::check_midi_output_port_index(midi_output_index).unwrap_or_else(midi_error)
             {
-                match LuaMidiProcessor::new(midi_input_index, midi_output_index, script_path, verbose) {
-                    Ok(processor) => {
-                        println!("Lua script loaded successfully. Processing MIDI...");
-                        processor.process_midi(running.clone());
-                    }
-                    Err(e) => {
-                        eprintln!("Error loading Lua script: {}", e);
-                    }
-                }
+                let processor = LuaMidiProcessor::new(
+                    midi_input_index, midi_output_index, lua_processor, verbose,
+                );
+                println!("Lua script loaded successfully. Processing MIDI...");
+                processor.process_midi(running.clone());
             }
         }
     }

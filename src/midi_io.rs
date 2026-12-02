@@ -104,14 +104,9 @@ impl MidiIn {
         Ok(())
     }
 
-    pub fn list_midi_input_ports() {
-        let mut midi_in = match MidiInput::new("midir reading input") {
-            Ok(input) => input,
-            Err(error) => {
-                eprintln!("Could not initialize MIDI input: {error}");
-                return;
-            }
-        };
+    pub fn list_midi_input_ports() -> Result<(), String> {
+        let mut midi_in = MidiInput::new("midir reading input")
+            .map_err(|error| format!("Could not initialize MIDI input: {error}"))?;
         midi_in.ignore(Ignore::None);
         println!("Available MIDI input ports:");
         for (i, port) in midi_in.ports().iter().enumerate() {
@@ -121,23 +116,19 @@ impl MidiIn {
             println!("{VIRTUAL_PORT}: Virtual mot input port");
         }
         println!();
+        Ok(())
     }
 
-    pub fn check_midi_input_port_index(index: usize) -> bool {
-        let midi_in = match MidiInput::new("midir reading input") {
-            Ok(input) => input,
-            Err(error) => {
-                eprintln!("Could not initialize MIDI input: {error}");
-                return false;
-            }
-        };
-        let valid = valid_port_index(index, midi_in.ports().len(), cfg!(target_family = "unix"));
-        if !valid {
-            eprintln!("{index} is an invalid MIDI input port index.");
-            MidiIn::list_midi_input_ports();
+    pub fn check_midi_input_port_index(index: usize) -> Result<bool, String> {
+        let midi_in = MidiInput::new("midir reading input")
+            .map_err(|error| format!("Could not initialize MIDI input: {error}"))?;
+        if valid_port_index(index, midi_in.ports().len(), cfg!(target_family = "unix")) {
+            Ok(true)
+        } else {
+            Err(format!("{index} is an invalid MIDI input port index. Use -l to list available ports."))
         }
-        valid
     }
+
 }
 
 pub struct MidiOut {
@@ -177,18 +168,13 @@ impl MidiOut {
         Ok(MidiOut { conn_out: connection })
     }
 
-    pub fn send_full(&mut self, message: &[u8]) {
-        self.conn_out.send(message).unwrap();
+    pub fn send_full(&mut self, message: &[u8]) -> Result<(), String> {
+        self.conn_out.send(message).map_err(|error| format!("Could not send MIDI message: {error}"))
     }
 
-    pub fn list_midi_output_ports() {
-        let midi_out = match MidiOutput::new("midir writing output") {
-            Ok(output) => output,
-            Err(error) => {
-                eprintln!("Could not initialize MIDI output: {error}");
-                return;
-            }
-        };
+    pub fn list_midi_output_ports() -> Result<(), String> {
+        let midi_out = MidiOutput::new("midir writing output")
+            .map_err(|error| format!("Could not initialize MIDI output: {error}"))?;
         println!("Available MIDI output ports:");
         for (i, port) in midi_out.ports().iter().enumerate() {
             println!("{}: {}", i, midi_out.port_name(port).unwrap_or_else(|_| "<unknown>".into()));
@@ -197,23 +183,19 @@ impl MidiOut {
             println!("{VIRTUAL_PORT}: Virtual mot output port");
         }
         println!();
+        Ok(())
     }
 
-    pub fn check_midi_output_port_index(index: usize) -> bool {
-        let midi_out = match MidiOutput::new("midir writing output") {
-            Ok(output) => output,
-            Err(error) => {
-                eprintln!("Could not initialize MIDI output: {error}");
-                return false;
-            }
-        };
-        let valid = valid_port_index(index, midi_out.ports().len(), cfg!(target_family = "unix"));
-        if !valid {
-            eprintln!("{index} is an invalid MIDI output port index.");
-            MidiOut::list_midi_output_ports();
+    pub fn check_midi_output_port_index(index: usize) -> Result<bool, String> {
+        let midi_out = MidiOutput::new("midir writing output")
+            .map_err(|error| format!("Could not initialize MIDI output: {error}"))?;
+        if valid_port_index(index, midi_out.ports().len(), cfg!(target_family = "unix")) {
+            Ok(true)
+        } else {
+            Err(format!("{index} is an invalid MIDI output port index. Use -l to list available ports."))
         }
-        valid
     }
+
 }
 
 #[cfg(test)]
@@ -239,7 +221,7 @@ mod tests {
         }).expect("virtual destination should be visible");
         drop(output);
         let mut output = MidiOut::new(index).unwrap();
-        output.send_full(&[0x90, 60, 100]);
+        output.send_full(&[0x90, 60, 100]).unwrap();
         assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), vec![0x90, 60, 100]);
     }
 
