@@ -87,7 +87,7 @@ mot midi_to_osc 127.0.0.1:5566 /midi_transport 6666
 
 ### OSC to MIDI bridge
 
-This application receives OSC messages and sends them to a MIDI device. This is ideal if you want to receive messages coming from the @midi_to_osc@ command. The decoding is simple: it expects OSC messages with each byte of a midi message encoded in an integer. Each integer is packed in a byte and send to MIDI transparently. There is a check if the integer is positive and under 256.
+This application receives OSC messages and sends them to a MIDI device. This is ideal if you want to receive messages coming from the @midi_to_osc@ command. The decoding is simple: it expects OSC messages with each byte of a midi message encoded in an integer. Each integer is packed in a byte and send to MIDI transparently. Each OSC argument must be an integer between 0 and 255 inclusive. Empty messages and messages with an invalid argument are ignored in full. OSC bundles are printed but not forwarded to MIDI.
 
 It also allows to create a virtual MIDI port. The following example receives OSC on UDP port 5566 and sends it to a virtual midi port. 
 

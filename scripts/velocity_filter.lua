@@ -18,16 +18,12 @@ function process_midi(message)
     local status = message[1]
     local msg_type = get_message_type(status)
     
-    -- For note messages, check velocity
-    if (msg_type == NOTE_ON or msg_type == NOTE_OFF) and #message >= 3 then
-        local velocity = message[3]
-        
-        -- Filter out notes below threshold
-        if velocity <= VELOCITY_THRESHOLD then
-            return {}  -- Return empty array to filter
-        end
+    -- Note-off velocity is release velocity and must not be used as an attack gate.
+    if msg_type == NOTE_ON and #message >= 3 and message[3] > 0
+        and message[3] <= VELOCITY_THRESHOLD then
+        return {}
     end
-    
+
     -- Pass through the message in array format
     return {message}
 end

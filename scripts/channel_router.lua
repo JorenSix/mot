@@ -17,7 +17,7 @@ function process_midi(message)
     local channel = get_channel(status)
     
     -- If message is on source channel, remap to destination channel
-    if channel == SOURCE_CHANNEL then
+    if status >= 0x80 and status < 0xF0 and channel == SOURCE_CHANNEL then
         -- Keep message type, replace channel
         local new_status = (status & 0xF0) | DEST_CHANNEL
         message[1] = new_status

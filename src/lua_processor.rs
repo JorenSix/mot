@@ -16,6 +16,7 @@ impl LuaProcessor {
         // Execute the script to load functions
         lua.load(&script_content).exec()?;
         
+        let _: LuaFunction = lua.globals().get("process_midi")?;
         Ok(LuaProcessor { lua })
     }
     
@@ -34,52 +35,147 @@ impl LuaProcessor {
         // Call the Lua function with the message
         let result: LuaValue = process_fn.call(message_table)?;
         
-        // Handle the result
         match result {
-            LuaValue::Nil => Ok(Vec::new()), // Filter the message (return empty array)
+            LuaValue::Nil => Ok(Vec::new()),
             LuaValue::Table(table) => {
-                // Check if this is an array of messages or a single message
-                // If first element is a number, it's a single MIDI message
-                // If first element is a table, it's an array of messages
-                
-                let first_value: LuaValue = table.get(1)?;
-                
-                match first_value {
-                    LuaValue::Integer(_) | LuaValue::Number(_) => {
-                        // Single MIDI message: {status, data1, data2, ...}
-                        let mut output = Vec::new();
-                        for pair in table.pairs::<usize, u8>() {
-                            let (_key, value) = pair?;
-                            output.push(value);
+                let values = dense_values(table)?;
+                match values.first() {
+                    None => Ok(Vec::new()),
+                    Some(LuaValue::Integer(_) | LuaValue::Number(_)) => {
+                        Ok(vec![midi_bytes(values)?])
+                    }
+                    Some(LuaValue::Table(_)) => values.into_iter().map(|value| {
+                        match value {
+                            LuaValue::Table(table) => midi_bytes(dense_values(table)?),
+                            _ => Err(invalid_result()),
                         }
-                        Ok(vec![output])
-                    }
-                    LuaValue::Table(_) => {
-                        // Array of MIDI messages: {{status, data1, data2}, {status, data1, data2}, ...}
-                        let mut messages = Vec::new();
-                        for pair in table.pairs::<usize, LuaTable>() {
-                            let (_key, msg_table) = pair?;
-                            let mut output = Vec::new();
-                            for msg_pair in msg_table.pairs::<usize, u8>() {
-                                let (_msg_key, value) = msg_pair?;
-                                output.push(value);
-                            }
-                            messages.push(output);
-                        }
-                        Ok(messages)
-                    }
-                    LuaValue::Nil => {
-                        // Empty table, return empty array
-                        Ok(Vec::new())
-                    }
-                    _ => Err(LuaError::RuntimeError(
-                        "process_midi must return nil, a table of bytes, or an array of byte tables".to_string(),
-                    )),
+                    }).collect(),
+                    _ => Err(invalid_result()),
                 }
             }
-            _ => Err(LuaError::RuntimeError(
-                "process_midi must return nil, a table of bytes, or an array of byte tables".to_string(),
-            )),
+            _ => Err(invalid_result()),
         }
+    }
+}
+
+fn invalid_result() -> LuaError {
+    LuaError::RuntimeError(
+        "process_midi must return nil, a dense table of bytes, or a dense array of byte tables".into(),
+    )
+}
+
+fn dense_values(table: LuaTable<'_>) -> LuaResult<Vec<LuaValue<'_>>> {
+    let mut entries = Vec::new();
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair?;
+        match key {
+            LuaValue::Integer(index) if index > 0 => entries.push((index, value)),
+            _ => return Err(invalid_result()),
+        }
+    }
+    entries.sort_unstable_by_key(|(index, _)| *index);
+    if entries.iter().enumerate().any(|(i, (index, _))| *index != (i + 1) as i64) {
+        return Err(invalid_result());
+    }
+    Ok(entries.into_iter().map(|(_, value)| value).collect())
+}
+
+fn midi_bytes(values: Vec<LuaValue<'_>>) -> LuaResult<Vec<u8>> {
+    values.into_iter().map(|value| match value {
+        LuaValue::Integer(n) if (0..=255).contains(&n) => Ok(n as u8),
+        LuaValue::Number(n) if n.fract() == 0.0 && (0.0..=255.0).contains(&n) => Ok(n as u8),
+        _ => Err(invalid_result()),
+    }).collect()
+
+}
+
+#[cfg(test)]
+mod baseline_tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_preserves_midi_message() {
+        let processor = LuaProcessor::new("scripts/passthrough.lua").unwrap();
+        assert_eq!(processor.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
+    }
+
+    #[test]
+    fn chord_script_generates_notes_and_releases() {
+        let processor = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        let on = processor.process_message(&[0x90, 60, 100]).unwrap();
+        let off = processor.process_message(&[0x80, 60, 0]).unwrap();
+        assert_eq!(on.len(), 3);
+        assert_eq!(off.len(), 3);
+        assert!(on.contains(&vec![0x90, 60, 100]));
+        assert!(off.contains(&vec![0x80, 60, 0]));
+    }
+
+    #[test]
+    fn velocity_filter_drops_quiet_note() {
+        let processor = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        assert!(processor.process_message(&[0x90, 60, 10]).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+
+    fn processor(script: &str) -> LuaProcessor {
+        let lua = Lua::new();
+        lua.load(script).exec().unwrap();
+        LuaProcessor { lua }
+    }
+
+    #[test]
+    fn validates_dense_arrays_and_preserves_order() {
+        let p = processor("function process_midi(_) return {[3]=3,[1]=1,[2]=2} end");
+        assert_eq!(p.process_message(&[]).unwrap(), vec![vec![1, 2, 3]]);
+        let p = processor("function process_midi(_) return {[2]={9,8},[1]={3,2,1}} end");
+        assert_eq!(p.process_message(&[]).unwrap(), vec![vec![3, 2, 1], vec![9, 8]]);
+        for result in ["{[2]=1}", "{1, [3]=2}", "{[1]=1, foo=2}", "{1.5}", "{256}", "{{1}, {false}}"] {
+            let p = processor(&format!("function process_midi(_) return {} end", result));
+            assert!(p.process_message(&[]).is_err(), "{result}");
+        }
+    }
+
+    #[test]
+    fn script_errors_do_not_prevent_later_messages() {
+        let p = processor("function process_midi(m) if m[1] == 1 then error('bad') end return m end");
+        assert!(p.process_message(&[1]).is_err());
+        assert_eq!(p.process_message(&[2, 3]).unwrap(), vec![vec![2, 3]]);
+        let empty = processor("function process_midi(_) return nil end");
+        assert!(empty.process_message(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn release_and_channel_behavior() {
+        let filter = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        assert_eq!(filter.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
+        assert_eq!(filter.process_message(&[0x80, 60, 0]).unwrap(), vec![vec![0x80, 60, 0]]);
+        let router = LuaProcessor::new("scripts/channel_router.lua").unwrap();
+        assert_eq!(router.process_message(&[0xf0, 1, 0xf7]).unwrap(), vec![vec![0xf0, 1, 0xf7]]);
+        assert_eq!(router.process_message(&[0x90, 60, 1]).unwrap(), vec![vec![0x95, 60, 1]]);
+    }
+
+    #[test]
+    fn chords_track_channels_and_overlapping_notes() {
+        let p = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        p.process_message(&[0x90, 60, 100]).unwrap();
+        p.process_message(&[0x91, 60, 100]).unwrap();
+        p.process_message(&[0x90, 64, 100]).unwrap();
+        let off = p.process_message(&[0x80, 60, 0]).unwrap();
+        assert!(!off.contains(&vec![0x80, 64, 0]));
+        assert_eq!(p.process_message(&[0x81, 60, 0]).unwrap().len(), 3);
+        assert!(p.process_message(&[0x90, 64, 0]).unwrap().contains(&vec![0x80, 64, 0]));
+    }
+
+    #[test]
+    fn arpeggiator_releases_played_notes() {
+        let p = LuaProcessor::new("scripts/arpeggiator.lua").unwrap();
+        assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
+        assert_eq!(p.process_message(&[0x90, 64, 100]).unwrap(), vec![vec![0x90, 64, 100]]);
+        assert_eq!(p.process_message(&[0x90, 60, 0]).unwrap(), vec![vec![0x80, 60, 0]]);
+        assert_eq!(p.process_message(&[0x80, 64, 0]).unwrap(), vec![vec![0x80, 64, 0]]);
     }
 }
