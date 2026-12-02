@@ -45,8 +45,9 @@ jobs:
         uses: rust-build/rust-build.action@v1.4.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TOOLCHAIN_VERSION: "1.81"
+          TOOLCHAIN_VERSION: "1.100.1"
         with:
           RUSTTARGET: ${{ matrix.target }}
+          EXTRA_COMMAND_FLAGS: "--locked"
           ARCHIVE_TYPES: ${{ matrix.archive }}
           EXTRA_FILES: "README.md LICENSE"
