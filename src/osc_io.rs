@@ -151,8 +151,10 @@ mod baseline_tests {
     #[test]
     fn osc_sender_reports_invalid_destination_and_send_failure() {
         assert!(OscSender::new("invalid".into()).err().unwrap().contains("Invalid OSC destination"));
-        let sender = OscSender::new("127.0.0.1:0".into()).unwrap();
-        assert!(sender.send("/test".into(), vec![]).unwrap_err().contains("Could not send OSC message"));
+        let sender = OscSender::new("127.0.0.1:1234".into()).unwrap();
+        // An IPv4 UDP payload cannot exceed 65,507 bytes on any platform.
+        let oversized = OscType::Blob(vec![0; 70_000]);
+        assert!(sender.send("/test".into(), vec![oversized]).unwrap_err().contains("Could not send OSC message"));
     }
 
     #[test]

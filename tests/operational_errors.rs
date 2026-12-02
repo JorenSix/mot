@@ -40,11 +40,13 @@ fn osc_send_reports_invalid_input_and_network_errors() {
     assert_failed_with(process.wait_with_output().unwrap(), "Could not read from stdin");
 
     let mut process = Command::new(env!("CARGO_BIN_EXE_mot"))
-        .args(["osc_send", "127.0.0.1:0"])
+        .args(["osc_send", "127.0.0.1:1234"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    process.stdin.take().unwrap().write_all(b"/test\n").unwrap();
+    // The resulting encoded OSC datagram exceeds the IPv4 UDP payload limit.
+    let input = format!("/test {}\n", "x".repeat(70_000));
+    process.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     assert_failed_with(process.wait_with_output().unwrap(), "Could not send OSC message");
 }
