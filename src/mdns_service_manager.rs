@@ -1,4 +1,4 @@
-use mdns_sd::{ServiceDaemon, ServiceInfo, DaemonEvent, IfKind};
+use mdns_sd::{ServiceDaemon, ServiceInfo, DaemonEvent, IfKind, RecvTimeoutError};
 use std::net::{IpAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A simple wrapper for mDNS service registration
 pub struct MdnsService {
-    daemon: Arc<ServiceDaemon>,
+    daemon: ServiceDaemon,
     service_fullname: Option<String>,
     daemon_shutdown: bool,
 }
@@ -18,7 +18,7 @@ impl MdnsService {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let daemon = ServiceDaemon::new()?;
         Ok(Self {
-            daemon: Arc::new(daemon),
+            daemon,
             service_fullname: None,
             daemon_shutdown: false,
         })
@@ -97,11 +97,11 @@ impl MdnsService {
                         return Err(Box::new(e));
                     }
                 }
-                Err(flume::RecvTimeoutError::Timeout) => {
+                Err(RecvTimeoutError::Timeout) => {
                     // Timeout occurred, check running flag and continue
                     continue;
                 }
-                Err(flume::RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Disconnected) => {
                     // Channel disconnected, exit gracefully
                     break;
                 }

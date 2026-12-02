@@ -38,8 +38,6 @@ impl OscSender {
 
 pub struct OscServer<F> {
     packet_handler: F,
-    pub last_returned: u32,
-    pub is_listening: bool,
 }
 
 impl<F> OscServer<F>
@@ -49,8 +47,6 @@ where
     pub fn new(packet_handler: F) -> OscServer<F> {
         OscServer {
             packet_handler: packet_handler,
-            last_returned: 0,
-            is_listening: false,
         }
     }
 
@@ -62,7 +58,6 @@ where
     ) -> Result<u32, String> {
         sock.set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(|error| format!("Could not configure OSC listener: {error}"))?;
-        self.is_listening = true;
 
         // A full-size buffer accepts the maximum IPv4 UDP payload (65,507 bytes).
         // Unlike an MTU-sized buffer, it cannot silently truncate a valid datagram.
@@ -85,7 +80,6 @@ where
                         _ => { eprintln!("Ignoring malformed OSC packet"); continue; }
                     };
                     return_value = (self.packet_handler)(packet);
-                    self.last_returned = return_value;
                     
                     msg_counter = msg_counter + 1;
                     
@@ -101,7 +95,6 @@ where
                             continue;
                         }
                         _ => {
-                            self.is_listening = false;
                             return Err(format!("Error receiving OSC packet: {e}"));
                         }
                     }
@@ -109,7 +102,6 @@ where
             }
         }
 
-        self.is_listening = false;
         println!("OSC Server stopped gracefully");
         Ok(return_value)
     }
