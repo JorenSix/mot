@@ -41,12 +41,13 @@ impl MidiRoundTrip {
         }
     }
 
-    fn respond_to_midi(mut self) {
+    fn respond_to_midi(mut self, running: Arc<AtomicBool>) {
         self.midi_in.listen(
             move |_time_stamp, message, _| {
                 self.midi_out.send_full(message);
             },
             (),
+            running,
         ).unwrap_or_else(midi_error);
     }
 }
@@ -62,7 +63,7 @@ impl MidiEcho {
         }
     }
 
-    fn echo_midi(self) {
+    fn echo_midi(self, running: Arc<AtomicBool>) {
         let mut message_index = 0;
         self.midi_in.listen(
             move |time_stamp, message, _| {
@@ -70,6 +71,7 @@ impl MidiEcho {
                 message_index = message_index + 1;
             },
             (),
+            running,
         ).unwrap_or_else(midi_error);
     }
 }
@@ -221,7 +223,7 @@ impl MidiToOsc {
         }
     }
 
-    fn midi_to_osc(self) {
+    fn midi_to_osc(self, running: Arc<AtomicBool>) {
         let mut message_index = 0;
 
         self.midi_in.listen(
@@ -238,6 +240,7 @@ impl MidiToOsc {
                     .send(self.osc_path_address.to_string(), osc_args);
             },
             (),
+            running,
         ).unwrap_or_else(midi_error);
     }
 }
@@ -264,7 +267,7 @@ impl LuaMidiProcessor {
         })
     }
 
-    fn process_midi(mut self) {
+    fn process_midi(mut self, running: Arc<AtomicBool>) {
         let mut message_count = 0;
         
         self.midi_in.listen(
@@ -297,6 +300,7 @@ impl LuaMidiProcessor {
                 }
             },
             (),
+            running,
         ).unwrap_or_else(midi_error);
     }
 }
@@ -311,12 +315,27 @@ fn is_host_with_port(v: &str) -> Result<String, String> {
     }
 }
 
-fn osc_send(osc_target_host_address: &str, verbose: bool) {
-    let stdin = io::stdin();
+fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBool>) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
 
     let osc_sender = OscSender::new(osc_target_host_address.to_string());
-    for line in stdin.lock().lines() {
-        let line = line.unwrap(); // Handle potential error
+    while running.load(Ordering::SeqCst) {
+        let line = match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => {
+                eprintln!("Could not read from stdin: {error}");
+                std::process::exit(1);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let mut tokens: Vec<&str> = line.split_whitespace().collect();
 
         // do not send empty messages
@@ -528,7 +547,7 @@ fn main() {
                 .expect("`midi_input_index` is required");
             //let midi_input_index = usize::from_str(sub_matches.value_of("midi_input_index").unwrap()).unwrap();
             if midi_io::MidiIn::check_midi_input_port_index(midi_input_index) {
-                MidiEcho::new(midi_input_index).echo_midi();
+                MidiEcho::new(midi_input_index).echo_midi(running.clone());
             }
         }
     }
@@ -537,7 +556,7 @@ fn main() {
         let osc_target_host_address = sub_matches.get_one::<String>("host:port").unwrap();
         let verbose =
             sub_matches.value_source("verbose") == Some(clap::parser::ValueSource::CommandLine);
-        osc_send(osc_target_host_address, verbose);
+        osc_send(osc_target_host_address, verbose, running.clone());
     }
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_to_osc") {
@@ -559,7 +578,7 @@ fn main() {
                     verbose,
                     osc_target_osc_address,
                 )
-                .midi_to_osc();
+                .midi_to_osc(running.clone());
             }
         }
     }
@@ -599,11 +618,17 @@ fn main() {
                     .unwrap();
 
                 let mdns_running = running.clone();
-                thread::spawn(move || {
-                    mdns.run_with_interrupt(mdns_running).unwrap();
+                let mdns_worker = thread::spawn(move || {
+                    if let Err(error) = mdns.run_with_interrupt(mdns_running) {
+                        eprintln!("mDNS worker failed: {error}");
+                    }
                 });
 
                 OscToMidi::osc_to_midi(osc_host_address,running.clone());
+                running.store(false, Ordering::SeqCst);
+                if mdns_worker.join().is_err() {
+                    eprintln!("mDNS worker panicked");
+                }
             }
         }
     }
@@ -625,11 +650,18 @@ fn main() {
             .unwrap();
 
         let mdns_running = running.clone();
-        thread::spawn(move || {
-            mdns.run_with_interrupt(mdns_running).unwrap();
+        let mdns_worker = thread::spawn(move || {
+            if let Err(error) = mdns.run_with_interrupt(mdns_running) {
+                eprintln!("mDNS worker failed: {error}");
+            }
         });
 
-        osc_io::OscServer::new(addr, osc_io::OscServer::echo_osc_packet).listen_with_interrupt(running);
+        osc_io::OscServer::new(addr, osc_io::OscServer::echo_osc_packet)
+            .listen_with_interrupt(running.clone());
+        running.store(false, Ordering::SeqCst);
+        if mdns_worker.join().is_err() {
+            eprintln!("mDNS worker panicked");
+        }
     }
 
     if let Some(sub_matches) = matches.subcommand_matches("midi_roundtrip_latency") {
@@ -647,7 +679,7 @@ fn main() {
             if midi_io::MidiIn::check_midi_input_port_index(midi_input_index)
                 && midi_io::MidiOut::check_midi_output_port_index(midi_output_index)
             {
-                MidiRoundTrip::new(midi_input_index, midi_output_index).respond_to_midi();
+                MidiRoundTrip::new(midi_input_index, midi_output_index).respond_to_midi(running.clone());
             }
         }
     }
@@ -676,7 +708,7 @@ fn main() {
                 match LuaMidiProcessor::new(midi_input_index, midi_output_index, script_path, verbose) {
                     Ok(processor) => {
                         println!("Lua script loaded successfully. Processing MIDI...");
-                        processor.process_midi();
+                        processor.process_midi(running.clone());
                     }
                     Err(e) => {
                         eprintln!("Error loading Lua script: {}", e);

@@ -3,7 +3,10 @@ use midir::{Ignore, MidiInput, MidiOutput, MidiOutputConnection};
 #[cfg(target_family = "unix")]
 use midir::os::unix::{VirtualInput, VirtualOutput};
 
-use std::io::stdin;
+use std::io::{stdin, IsTerminal};
+use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const VIRTUAL_PORT: usize = 6666;
 
@@ -13,6 +16,26 @@ fn valid_port_index(index: usize, port_count: usize, supports_virtual: bool) -> 
     } else {
         index < port_count
     }
+}
+
+fn wait_for_stop(
+    running: &AtomicBool,
+    receiver: Option<mpsc::Receiver<Result<bool, String>>>,
+) -> Result<(), String> {
+    let mut receiver = receiver;
+    while running.load(Ordering::SeqCst) {
+        if let Some(ref channel) = receiver {
+            match channel.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) | Err(mpsc::RecvTimeoutError::Disconnected) => receiver = None,
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
 }
 
 pub struct MidiIn {
@@ -28,7 +51,7 @@ impl MidiIn {
         Ok(MidiIn { midi_in, midi_in_index })
     }
 
-    pub fn listen<F, T: 'static + Send>(self, callback: F, data: T) -> Result<(), String>
+    pub fn listen<F, T: 'static + Send>(self, callback: F, data: T, running: Arc<AtomicBool>) -> Result<(), String>
     where
         F: FnMut(u64, &[u8], &mut T) + Send + 'static,
     {
@@ -62,9 +85,20 @@ impl MidiIn {
                 .map_err(|error| format!("Could not connect MIDI input: {error}"))?
         };
 
-        let mut input = String::new();
-        stdin().read_line(&mut input)
-            .map_err(|error| format!("Could not read from stdin: {error}"))?;
+        let receiver = if stdin().is_terminal() {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut input = String::new();
+                let result = stdin().read_line(&mut input)
+                    .map(|count| count > 0)
+                    .map_err(|error| format!("Could not read from stdin: {error}"));
+                let _ = sender.send(result);
+            });
+            Some(receiver)
+        } else {
+            None
+        };
+        wait_for_stop(&running, receiver)?;
         drop(connection);
         println!("Closing MIDI port");
         Ok(())
@@ -215,7 +249,7 @@ mod tests {
             eprintln!("MIDI backend unavailable; skipping input port check");
             return;
         };
-        let result = input.listen(|_, _, _: &mut ()| {}, ());
+        let result = input.listen(|_, _, _: &mut ()| {}, (), Arc::new(AtomicBool::new(true)));
         assert!(result.unwrap_err().contains("no longer available"));
     }
 
@@ -223,6 +257,26 @@ mod tests {
     fn unavailable_output_is_reported() {
         let result = MidiOut::new(usize::MAX);
         assert!(matches!(result, Err(error) if error.contains("no longer available") || error.contains("Could not initialize")));
+    }
+
+    #[test]
+    fn stop_waits_for_interrupt_after_input_eof() {
+        let running = Arc::new(AtomicBool::new(true));
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(false)).unwrap();
+        let other = running.clone();
+        let handle = std::thread::spawn(move || wait_for_stop(&other, Some(receiver)));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!handle.is_finished());
+        running.store(false, Ordering::SeqCst);
+        assert!(handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn stop_returns_when_enter_is_pressed() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Ok(true)).unwrap();
+        assert!(wait_for_stop(&AtomicBool::new(true), Some(receiver)).is_ok());
     }
 
     #[test]
