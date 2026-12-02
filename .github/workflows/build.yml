@@ -7,7 +7,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - run: cargo test --locked
       - run: cargo build --locked --release
