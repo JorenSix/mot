@@ -1,53 +1,211 @@
 name: Release mot
 
+# Release by pushing a tag (git push origin v1.0.0) or by running this
+# workflow manually: gh workflow run release.yml -f tag=v1.0.0
+# A manual run creates the tag at the selected commit when it does not exist.
+
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release, e.g. v1.0.0 (must match the version in Cargo.toml)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
-  release:
-    name: release ${{ matrix.target }}
+  prepare:
+    name: Prepare tag
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check version and create tag
+        id: tag
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${TAG#v}" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $CARGO_VERSION"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists at $(git rev-list -n1 "$TAG")"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+            echo "Created tag $TAG at $GITHUB_SHA"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.os_name }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-gnu
-            archive: zip
+          - os_name: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            smoke: true
+          - os_name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            smoke: true
+          - os_name: linux-armv7
+            runner: ubuntu-latest
+            target: armv7-unknown-linux-gnueabihf
+            cross: true
+            smoke: false
+          - os_name: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            smoke: true
+          - os_name: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            smoke: false
+          - os_name: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            smoke: true
+          - os_name: windows-aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            smoke: true
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
+      - uses: actions/checkout@v5
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install ALSA headers
+        if: runner.os == 'Linux' && !matrix.cross
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@cross
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --locked --release --target ${{ matrix.target }}
+          else
+            cargo build --locked --release --target ${{ matrix.target }}
+          fi
+
+      - name: Locate binary
+        id: bin
+        run: |
+          EXE=mot
+          if [ "${{ runner.os }}" = "Windows" ]; then EXE=mot.exe; fi
+          echo "path=target/${{ matrix.target }}/release/$EXE" >> "$GITHUB_OUTPUT"
+          echo "name=$EXE" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        if: matrix.smoke
+        run: |
+          "${{ steps.bin.outputs.path }}" --version
+          "${{ steps.bin.outputs.path }}" --help
+
+      - name: Package
+        run: |
+          STAGE="mot-${{ matrix.os_name }}"
+          mkdir -p "$STAGE" dist
+          cp "${{ steps.bin.outputs.path }}" README.md LICENSE "$STAGE/"
+          cp -R scripts "$STAGE/scripts"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "dist/$STAGE.zip" "$STAGE" >/dev/null
+          else
+            tar -czf "dist/$STAGE.tar.gz" "$STAGE"
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mot-${{ matrix.os_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  create-release:
+    name: Create GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release-assets/ \;
+          ls -l release-assets
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          PREV_TAG=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || echo "")
+          {
+            echo "# Release $TAG"
+            echo
+            if [ -n "$PREV_TAG" ]; then
+              echo "## What's Changed"
+              echo
+              git log --no-merges --format='%h%x09%s' "$PREV_TAG..$TAG" \
+                | awk -F'\t' '!seen[$2]++ { print "- " $2 " (" $1 ")" }'
+              echo
+              echo "**Full Changelog:** https://github.com/${{ github.repository }}/compare/$PREV_TAG...$TAG"
+            else
+              echo "Initial release of mot, MIDI and OSC Tools."
+            fi
+            echo
+            echo "Each archive contains the \`mot\` executable, the example Lua processor scripts, README and license."
+            echo
+            echo "**Supported Platforms:** Linux (x64/ARM64/ARMv7), macOS (Intel/Apple Silicon), Windows (x64/ARM64)"
+          } > release_notes.md
+          cat release_notes.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Release ${{ needs.prepare.outputs.tag }}
+          body_path: release_notes.md
+          files: release-assets/*
           draft: false
-          prerelease: false
-          body: |
-            ## What's Changed
-            
-            Release ${{ github.ref_name }} of mot - MIDI and OSC Tools.
-            
-            ### Download
-            - Windows: `mot-${{ github.ref_name }}-x86_64-pc-windows-gnu.zip`
-            
-            See commit history for detailed changes.
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Compile and release
-        uses: rust-build/rust-build.action@v1.4.5
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TOOLCHAIN_VERSION: "1.100.1"
-        with:
-          RUSTTARGET: ${{ matrix.target }}
-          EXTRA_COMMAND_FLAGS: "--locked"
-          ARCHIVE_TYPES: ${{ matrix.archive }}
-          EXTRA_FILES: "README.md LICENSE"
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          generate_release_notes: false

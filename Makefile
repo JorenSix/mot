@@ -39,7 +39,6 @@ win_install:
 
 win_release:
 	cargo build --release --target=x86_64-pc-windows-gnu
-	cp target/x86_64-pc-windows-gnu/release/mot.exe misc/executables/
 
 #https://rust-lang.github.io/rustup-components-history/
 list:

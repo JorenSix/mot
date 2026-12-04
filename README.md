@@ -15,7 +15,13 @@ mot consists of several MIDI and OSC command line tools. These are mainly of int
 
 ## Install MIDI and OSC Tools mot
 
-Building from source requires [Rust and Cargo](https://www.rust-lang.org/tools/install) 1.100.1 or later and a C compiler for bundled Lua 5.4. On Debian or Ubuntu, install `build-essential libasound2-dev pkg-config` first. When available, published binaries can be found on the [releases page](https://github.com/JorenSix/mot/releases). The Windows release workflow packages the executable, README and license. Obtain the scripts from the matching source tag. The checked-in Windows executable may not match the current source.
+Prebuilt binaries are published on the [releases page](https://github.com/JorenSix/mot/releases). Each archive contains the `mot` executable, the example Lua processor scripts, README and license:
+
+* `mot-linux-x86_64.tar.gz`, `mot-linux-aarch64.tar.gz`, `mot-linux-armv7.tar.gz` (32-bit Raspberry Pi OS). These need ALSA (`libasound2`).
+* `mot-macos-aarch64.tar.gz` (Apple Silicon), `mot-macos-x86_64.tar.gz` (Intel)
+* `mot-windows-x86_64.zip`, `mot-windows-aarch64.zip`
+
+Building from source requires [Rust and Cargo](https://www.rust-lang.org/tools/install) 1.100.1 or later and a C compiler for bundled Lua 5.4. On Debian or Ubuntu, install `build-essential libasound2-dev pkg-config` first.
 
 ~~~~~~
 git clone --depth 1 https://github.com/JorenSix/mot.git
