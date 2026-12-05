@@ -205,7 +205,7 @@ mot run flow.json
 mot run -v flow.json   # also print when each node starts and stops
 ~~~~~~
 
-`mot run` checks the flow first and lists any problems. Monitor output goes to standard output, prefixed with the node id. Node errors go to standard error. It stops on Ctrl+C or when every node has stopped, and exits with status 1 when a node failed. Relative Lua script paths are resolved against the working directory first, then against the folder of the flow file.
+`mot run` checks the flow first and lists any problems. Monitor output goes to standard output, prefixed with the node id. Node errors go to standard error. It stops on Ctrl+C or when every node has stopped, and exits with status 1 when a node failed. Relative Lua script paths are kept as written in the file. When a flow runs, in `mot run` or in `mot-gui`, they are looked up relative to the working directory, then to the folder of the flow file, then to the folder of the executable, where the release archives keep `scripts/`. A Lua script that hangs, for example in an endless loop, is interrupted when the flow stops.
 
 The example below runs two flows at once: *MIDI In → Lua arpeggiator → MIDI Out* and *MIDI In → MIDI→OSC → OSC Send*, with a Monitor on the second MIDI input. It uses virtual MIDI ports, so it runs on macOS and Linux:
 

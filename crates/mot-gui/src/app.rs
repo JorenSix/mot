@@ -8,6 +8,7 @@ use egui_snarl::ui::{NodeLayout, PinPlacement, SnarlStyle, SnarlWidget};
 use egui_snarl::Snarl;
 use mot_core::lua_processor::LuaProcessor;
 use mot_core::midi_io;
+use mot_flow::model::resolve_script;
 use mot_flow::{Flow, FlowEvent, FlowHandle, NodeKind};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -135,7 +136,7 @@ impl MotApp {
     fn start(&mut self) {
         self.stop();
         self.state.statuses.clear();
-        let flow = to_flow(&self.snarl);
+        let flow = to_flow(&self.snarl).resolved(self.path.as_deref());
         let (sender, events) = channel();
         match mot_flow::start(&flow, sender) {
             Ok(handle) => {
@@ -240,7 +241,8 @@ impl MotApp {
         });
         let Some(script) = script else { return };
         let name = self.node_name(node);
-        match LuaProcessor::new(&script) {
+        let resolved = resolve_script(&script, self.path.as_deref());
+        match LuaProcessor::new(&resolved.to_string_lossy()) {
             Ok(_) => {
                 self.state.status(node).error = None;
                 self.state.status(node).warning = None;

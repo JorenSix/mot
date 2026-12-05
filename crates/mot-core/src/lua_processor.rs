@@ -1,5 +1,8 @@
 use mlua::prelude::*;
+use mlua::{HookTriggers, VmState};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub struct LuaProcessor {
     lua: Lua,
@@ -20,6 +23,18 @@ impl LuaProcessor {
         Ok(LuaProcessor { lua })
     }
     
+    /// Interrupts a running script, for example one stuck in an endless loop,
+    /// once `running` becomes false. The interrupted call returns an error.
+    pub fn stop_when_cleared(&self, running: Arc<AtomicBool>) -> LuaResult<()> {
+        self.lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+            if running.load(Ordering::Relaxed) {
+                Ok(VmState::Continue)
+            } else {
+                Err(LuaError::RuntimeError("Lua script interrupted: the flow was stopped".into()))
+            }
+        })
+    }
+
     /// Process a MIDI message through the Lua script
     /// Returns a vector of processed MIDI messages (can be empty, single, or multiple messages)
     pub fn process_message(&self, message: &[u8]) -> LuaResult<Vec<Vec<u8>>> {
@@ -136,6 +151,21 @@ mod baseline_tests {
 #[cfg(test)]
 mod correctness_tests {
     use super::*;
+
+    #[test]
+    fn endless_scripts_are_interrupted_when_stopped() {
+        let p = processor("function process_midi(m) while true do end end");
+        let running = Arc::new(AtomicBool::new(true));
+        p.stop_when_cleared(running.clone()).unwrap();
+        let flag = running.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            flag.store(false, Ordering::SeqCst);
+        });
+        let error = p.process_message(&[144, 60, 100]).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        stopper.join().unwrap();
+    }
 
     fn processor(script: &str) -> LuaProcessor {
         let lua = Lua::new();

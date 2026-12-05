@@ -105,3 +105,32 @@ fn runs_an_osc_forwarding_flow() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[test]
+fn relative_scripts_resolve_next_to_the_flow_file() {
+    let dir = std::env::temp_dir().join(format!("mot-run-rel-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lua")).unwrap();
+    std::fs::write(dir.join("lua/pass.lua"), "function process_midi(m) return m end").unwrap();
+    let flow = dir.join("flow.json");
+    std::fs::write(&flow, r#"{"nodes":[
+        {"id":1,"kind":{"type":"ManualMidi","bytes":[144,60,100]}},
+        {"id":2,"kind":{"type":"LuaProcessor","script":"lua/pass.lua"}},
+        {"id":3,"kind":{"type":"Monitor"}}],
+      "edges":[{"from":{"node":1,"port":0},"to":{"node":2,"port":0}},
+               {"from":{"node":2,"port":0},"to":{"node":3,"port":0}}]}"#).unwrap();
+    // Run from another directory so only the flow file's folder has the script.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mot"))
+        .args(["run", "-v", flow.to_str().unwrap()])
+        .current_dir(std::env::temp_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let started = lines.by_ref().map(Result::unwrap).any(|line| line.contains("node 2 (Lua Processor) started"));
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(started, "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    // The file on disk still holds the relative path.
+    assert!(std::fs::read_to_string(&flow).unwrap().contains("\"lua/pass.lua\""));
+}

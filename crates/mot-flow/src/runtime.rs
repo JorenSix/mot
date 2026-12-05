@@ -19,6 +19,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(50);
+/// How long `stop` waits for workers. A worker blocked in a call that cannot
+/// be interrupted is left to finish on its own instead of freezing the caller.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A message travelling along an edge.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,8 +119,17 @@ impl FlowHandle {
     fn shutdown(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.triggers.clear();
+        let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+        while self.workers.iter().any(|(_, worker)| !worker.is_finished())
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
         for (_, worker) in self.workers.drain(..) {
-            let _ = worker.join();
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+            // Otherwise the thread is detached; it exits when its call returns.
         }
     }
 }
@@ -209,23 +221,25 @@ fn run_worker(worker: Worker) {
         NodeKind::MidiIn { port } => run_midi_in(&worker, &port.selector()),
         NodeKind::MidiOut { port } => MidiOut::open(&port.selector())
             .and_then(|mut out| sink(&worker, |message| match message {
-                Message::Midi(bytes) => out.send_full(&bytes).map_err(Failure::Stop),
+                Message::Midi(bytes) => out.send_full(&bytes),
                 Message::Osc(_) => Ok(()),
             })),
         NodeKind::OscReceive { bind, mdns_name } => run_osc_receive(&worker, &bind, mdns_name.as_deref()),
         NodeKind::OscSend { target } => OscSender::new(target).and_then(|sender| {
             sink(&worker, |message| match message {
-                Message::Osc(packet) => sender.send_packet(&packet).map_err(Failure::Stop),
+                Message::Osc(packet) => sender.send_packet(&packet),
                 Message::Midi(_) => Ok(()),
             })
         }),
         NodeKind::LuaProcessor { script } => LuaProcessor::new(&script)
             .map_err(|error| format!("could not load Lua script {script}: {error}"))
             .and_then(|lua| {
+                lua.stop_when_cleared(worker.running.clone())
+                    .map_err(|error| format!("could not install Lua stop hook: {error}"))?;
                 transform(&worker, |message, outputs| {
                     if let Message::Midi(bytes) = message {
                         let processed = lua.process_message(&bytes)
-                            .map_err(|error| Failure::Skip(format!("Lua processing error: {error}")))?;
+                            .map_err(|error| format!("Lua processing error: {error}"))?;
                         for bytes in processed {
                             outputs.send(Message::Midi(bytes));
                         }
@@ -266,13 +280,8 @@ fn run_worker(worker: Worker) {
     let _ = events.send(FlowEvent::Stopped { node: id });
 }
 
-/// How handling one message failed.
-enum Failure {
-    /// Report a warning and continue with the next message.
-    Skip(String),
-    /// Report an error and stop the node.
-    Stop(String),
-}
+/// Handling one message failed: report a warning and continue with the next message.
+type Failure = String;
 
 /// Collects MIDI bytes from OSC messages sent to `address`, including those in bundles.
 fn osc_packet_midi(packet: &OscPacket, address: &str) -> Vec<Vec<u8>> {
@@ -298,13 +307,11 @@ where
     let input = worker.input.as_ref().expect("node with an input");
     while worker.running.load(Ordering::SeqCst) {
         match input.recv_timeout(POLL) {
-            Ok(message) => match handle(message) {
-                Ok(()) => {}
-                Err(Failure::Skip(message)) => {
+            Ok(message) => {
+                if let Err(message) = handle(message) {
                     let _ = worker.events.send(FlowEvent::Warning { node: worker.id, message });
                 }
-                Err(Failure::Stop(message)) => return Err(message),
-            },
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -658,6 +665,45 @@ mod tests {
         running.store(false, Ordering::SeqCst);
         wait_for(&mut rx, |e| matches!(e, FlowEvent::Stopped { .. }));
         assert!(!handle.is_running());
+    }
+
+    #[test]
+    fn endless_lua_scripts_do_not_block_stop() {
+        let dir = std::env::temp_dir().join(format!("mot-lua-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop.lua");
+        std::fs::write(&path, "function process_midi(m) while true do end end").unwrap();
+        let mut flow = Flow::new();
+        let manual = flow.add(NodeKind::ManualMidi { bytes: vec![1] });
+        let lua = flow.add(NodeKind::LuaProcessor { script: path.to_string_lossy().into() });
+        let monitor = flow.add(NodeKind::Monitor);
+        flow.connect(manual, lua);
+        flow.connect(lua, monitor);
+        let (tx, mut rx) = events();
+        let handle = start(&flow, tx).unwrap();
+        wait_for(&mut rx, |e| *e == FlowEvent::Started { node: lua });
+        handle.trigger(manual);
+        thread::sleep(Duration::from_millis(100));
+        let begin = Instant::now();
+        handle.stop();
+        assert!(begin.elapsed() < Duration::from_secs(1), "stop took {:?}", begin.elapsed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_sends_are_warnings() {
+        let mut flow = Flow::new();
+        let manual = flow.add(NodeKind::ManualOsc { message: format!("/big {}", "x".repeat(70_000)) });
+        let send = flow.add(NodeKind::OscSend { target: "127.0.0.1:9".into() });
+        flow.connect(manual, send);
+        let (tx, mut rx) = events();
+        let handle = start(&flow, tx).unwrap();
+        wait_for(&mut rx, |e| *e == FlowEvent::Started { node: send });
+        handle.trigger(manual);
+        let FlowEvent::Warning { node, message } = wait_for(&mut rx, |e| matches!(e, FlowEvent::Warning { .. })) else { unreachable!() };
+        assert_eq!(node, send);
+        assert!(message.contains("Could not send OSC packet"), "{message}");
+        assert!(handle.is_running());
     }
 
     #[test]

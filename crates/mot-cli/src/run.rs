@@ -22,7 +22,7 @@ pub fn run_flow(path: &Path, verbose: bool, running: Arc<AtomicBool>) -> i32 {
     let name = |node: u32| format!("node {node} ({})", titles.get(&node).copied().unwrap_or("?"));
 
     let (sender, events) = channel();
-    let handle = match mot_flow::start_with_flag(&flow, sender, running) {
+    let handle = match mot_flow::start_with_flag(&flow.resolved(Some(path)), sender, running) {
         Ok(handle) => handle,
         Err(errors) => {
             eprintln!("Invalid flow {}:", path.display());

@@ -23,7 +23,7 @@ pub fn can_connect(from: &NodeKind, output: usize, to: &NodeKind, input: usize) 
 
 /// The next unused flow node id.
 pub fn next_id(snarl: &Snarl<GuiNode>) -> u32 {
-    snarl.nodes().map(|node| node.id + 1).max().unwrap_or(1)
+    snarl.nodes().map(|node| node.id.saturating_add(1)).max().unwrap_or(1)
 }
 
 /// Builds the flow to save or run. Nodes and edges are sorted by id so saved
@@ -43,7 +43,8 @@ pub fn to_flow(snarl: &Snarl<GuiNode>) -> Flow {
 }
 
 /// Builds the editor graph for a flow. Nodes without a saved position are laid
-/// out on a grid. Edges to unknown nodes are skipped.
+/// out on a grid. Edges to unknown nodes, missing pins or pins of another
+/// type are skipped.
 pub fn from_flow(flow: &Flow) -> Snarl<GuiNode> {
     let mut snarl = Snarl::new();
     let mut ids: HashMap<u32, NodeId> = HashMap::new();
@@ -56,7 +57,9 @@ pub fn from_flow(flow: &Flow) -> Snarl<GuiNode> {
         ids.insert(node.id, id);
     }
     for edge in &flow.edges {
-        if let (Some(&from), Some(&to)) = (ids.get(&edge.from.node), ids.get(&edge.to.node)) {
+        let (Some(&from), Some(&to)) = (ids.get(&edge.from.node), ids.get(&edge.to.node)) else { continue };
+        // Wires to pins that do not exist would be invisible and impossible to remove.
+        if can_connect(&snarl[from].kind, edge.from.port, &snarl[to].kind, edge.to.port) {
             snarl.connect(OutPinId { node: from, output: edge.from.port }, InPinId { node: to, input: edge.to.port });
         }
     }
@@ -104,6 +107,7 @@ mod tests {
         let a = flow.add(NodeKind::Monitor);
         flow.add(NodeKind::Monitor);
         flow.edges.push(Edge::new(a, 0, 42, 0));
+        flow.edges.push(Edge::new(a, 3, 2, 0));
         let snarl = from_flow(&flow);
         let back = to_flow(&snarl);
         assert_eq!(back.nodes.len(), 2);

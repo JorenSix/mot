@@ -1,3 +1,5 @@
+// Release builds on Windows start without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! mot-gui: a node editor to build and run MIDI/OSC/Lua flows.
 
 mod app;

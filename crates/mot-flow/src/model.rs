@@ -220,7 +220,7 @@ impl Flow {
 
     /// Adds a node with the next free id and returns that id.
     pub fn add(&mut self, kind: NodeKind) -> u32 {
-        let id = self.nodes.iter().map(|node| node.id + 1).max().unwrap_or(1);
+        let id = self.nodes.iter().map(|node| node.id.saturating_add(1)).max().unwrap_or(1);
         self.nodes.push(Node { id, kind, pos: None });
         id
     }
@@ -249,36 +249,48 @@ impl Flow {
         serde_json::to_string_pretty(self).expect("a flow always serializes")
     }
 
-    /// Reads a flow file. Relative Lua script paths that do not exist relative
-    /// to the working directory are resolved against the flow file's folder.
+    /// Reads a flow file. Paths are kept as written; see [`Flow::resolved`].
     pub fn load(path: &Path) -> Result<Flow, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("Could not read flow file {}: {error}", path.display()))?;
-        let mut flow = Flow::from_json(&text)?;
-        if let Some(base) = path.parent() {
-            flow.resolve_scripts(base);
+        Flow::from_json(&text)
+    }
+
+    /// A copy ready to run, with relative Lua script paths resolved by
+    /// [`resolve_script`]. Both `mot run` and `mot-gui` run flows this way.
+    pub fn resolved(&self, flow_file: Option<&Path>) -> Flow {
+        let mut flow = self.clone();
+        for node in &mut flow.nodes {
+            if let NodeKind::LuaProcessor { script } = &mut node.kind {
+                *script = resolve_script(script, flow_file).to_string_lossy().into_owned();
+            }
         }
-        Ok(flow)
+        flow
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         std::fs::write(path, self.to_json() + "\n")
             .map_err(|error| format!("Could not write flow file {}: {error}", path.display()))
     }
+}
 
-    fn resolve_scripts(&mut self, base: &Path) {
-        for node in &mut self.nodes {
-            if let NodeKind::LuaProcessor { script } = &mut node.kind {
-                let path = PathBuf::from(&*script);
-                if path.is_relative() && !path.exists() {
-                    let candidate = base.join(&path);
-                    if candidate.exists() {
-                        *script = candidate.to_string_lossy().into_owned();
-                    }
-                }
-            }
-        }
+/// Finds a Lua script given by a relative path: relative to the working
+/// directory, then to the flow file's folder, then to the folder of the
+/// running executable (where release archives keep `scripts/`). Returns the
+/// path unchanged when it is absolute or found nowhere.
+pub fn resolve_script(script: &str, flow_file: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(script);
+    if path.is_absolute() || path.exists() {
+        return path;
     }
+    let flow_dir = flow_file.and_then(Path::parent).map(Path::to_path_buf);
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    [flow_dir, exe_dir]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(&path))
+        .find(|candidate| candidate.exists())
+        .unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -353,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn load_resolves_scripts_relative_to_the_flow_file() {
+    fn scripts_resolve_relative_to_the_flow_file_but_load_keeps_them() {
         let dir = std::env::temp_dir().join(format!("mot-flow-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("lua")).unwrap();
         std::fs::write(dir.join("lua/x.lua"), "function process_midi(m) return m end").unwrap();
@@ -362,8 +374,12 @@ mod tests {
         let path = dir.join("flow.json");
         flow.save(&path).unwrap();
         let loaded = Flow::load(&path).unwrap();
-        let NodeKind::LuaProcessor { script } = &loaded.nodes[0].kind else { unreachable!() };
+        assert_eq!(loaded, flow, "paths are kept as written");
+        let runnable = loaded.resolved(Some(&path));
+        let NodeKind::LuaProcessor { script } = &runnable.nodes[0].kind else { unreachable!() };
         assert_eq!(PathBuf::from(script), dir.join("lua/x.lua"));
+        assert_eq!(resolve_script("not/there.lua", Some(&path)), PathBuf::from("not/there.lua"));
+        assert_eq!(loaded.resolved(None), loaded);
         assert!(Flow::load(&dir.join("missing.json")).unwrap_err().contains("Could not read"));
         std::fs::remove_dir_all(dir).unwrap();
     }
