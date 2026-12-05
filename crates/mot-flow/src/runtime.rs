@@ -231,11 +231,9 @@ fn run_worker(worker: Worker) {
                 Message::Midi(_) => Ok(()),
             })
         }),
-        NodeKind::LuaProcessor { script } => LuaProcessor::new(&script)
+        NodeKind::LuaProcessor { script } => LuaProcessor::new_with_running(&script, worker.running.clone())
             .map_err(|error| format!("could not load Lua script {script}: {error}"))
             .and_then(|lua| {
-                lua.stop_when_cleared(worker.running.clone())
-                    .map_err(|error| format!("could not install Lua stop hook: {error}"))?;
                 transform(&worker, |message, outputs| {
                     if let Message::Midi(bytes) = message {
                         let processed = lua.process_message(&bytes)
@@ -665,6 +663,24 @@ mod tests {
         running.store(false, Ordering::SeqCst);
         wait_for(&mut rx, |e| matches!(e, FlowEvent::Stopped { .. }));
         assert!(!handle.is_running());
+    }
+
+    #[test]
+    fn endless_lua_initialization_does_not_leave_a_worker_running() {
+        let dir = std::env::temp_dir().join(format!("mot-lua-init-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop.lua");
+        std::fs::write(&path, "while true do end; function process_midi(m) return m end").unwrap();
+        let mut flow = Flow::new();
+        let lua = flow.add(NodeKind::LuaProcessor { script: path.to_string_lossy().into() });
+        let (tx, mut rx) = events();
+        let handle = start(&flow, tx).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let begin = Instant::now();
+        handle.stop();
+        assert!(begin.elapsed() < Duration::from_secs(1));
+        wait_for(&mut rx, |event| *event == FlowEvent::Stopped { node: lua });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -25,6 +25,8 @@ struct Running {
     events: Receiver<FlowEvent>,
 }
 
+type PendingReload = (u32, String, Receiver<Result<(), String>>);
+
 pub struct MotApp {
     snarl: Snarl<GuiNode>,
     state: EditorState,
@@ -34,6 +36,7 @@ pub struct MotApp {
     discovery: Discovery,
     last_discovery: Instant,
     title: String,
+    reloads: Vec<PendingReload>,
 }
 
 fn style() -> SnarlStyle {
@@ -57,6 +60,7 @@ impl MotApp {
             discovery: Discovery::start(),
             last_discovery: Instant::now(),
             title: String::new(),
+            reloads: Vec::new(),
         };
         app.refresh_midi();
         match path {
@@ -99,6 +103,7 @@ impl MotApp {
     }
 
     fn load_flow(&mut self, flow: &Flow) {
+        self.reloads.clear();
         self.stop();
         self.snarl = from_flow(flow);
         self.state.statuses.clear();
@@ -256,30 +261,57 @@ impl MotApp {
     }
 
     fn reload_lua(&mut self, node: u32) {
+        if self.reloads.iter().any(|(pending_node, _, _)| *pending_node == node) {
+            return;
+        }
         let script = self.snarl.nodes().find(|n| n.id == node).and_then(|n| match &n.kind {
             NodeKind::LuaProcessor { script } => Some(script.clone()),
             _ => None,
         });
         let Some(script) = script else { return };
-        let name = self.node_name(node);
         let resolved = resolve_script(&script, self.path.as_deref());
-        match LuaProcessor::new(&resolved.to_string_lossy()) {
-            Ok(_) => {
-                self.state.status(node).error = None;
-                self.state.status(node).warning = None;
-                if self.running.is_some() {
-                    self.info(format!("{name}: reloaded {script}, restarting the flow"));
-                    self.start();
-                } else {
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let result = LuaProcessor::new(&resolved.to_string_lossy())
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        self.reloads.push((node, script, receiver));
+    }
+
+    fn poll_reloads(&mut self) {
+        let mut pending = Vec::new();
+        for (node, script, receiver) in std::mem::take(&mut self.reloads) {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    pending.push((node, script, receiver));
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("script validation worker stopped".into()),
+            };
+            if !self.snarl.nodes().any(|n| n.id == node && matches!(&n.kind, NodeKind::LuaProcessor { script: current } if current == &script)) {
+                continue;
+            }
+            let name = self.node_name(node);
+            match result {
+                Ok(()) => {
+                    self.state.status(node).error = None;
+                    self.state.status(node).warning = None;
                     self.info(format!("{name}: {script} loads correctly"));
+                    if self.running.is_some() {
+                        self.start();
+                    }
+                }
+                Err(error) => {
+                    let message = format!("could not load Lua script {script}: {error}");
+                    self.state.status(node).error = Some(message.clone());
+                    self.error(format!("{name}: {message}"));
                 }
             }
-            Err(error) => {
-                let message = format!("could not load Lua script {script}: {error}");
-                self.state.status(node).error = Some(message.clone());
-                self.error(format!("{name}: {message}"));
-            }
         }
+        self.reloads = pending;
     }
 
     fn window_title(&self) -> String {
@@ -352,6 +384,7 @@ impl MotApp {
 impl eframe::App for MotApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_runtime();
+        self.poll_reloads();
         if self.last_discovery.elapsed() > Duration::from_secs(1) {
             self.state.osc_services = self.discovery.services();
             self.last_discovery = Instant::now();
