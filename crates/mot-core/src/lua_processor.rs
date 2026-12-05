@@ -11,18 +11,32 @@ pub struct LuaProcessor {
 impl LuaProcessor {
     /// Create a new Lua processor and load a script file
     pub fn new(script_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let lua = Lua::new();
-        
-        // Read the Lua script
-        let script_content = fs::read_to_string(script_path)?;
-        
-        // Execute the script to load functions
-        lua.load(&script_content).exec()?;
-        
-        let _: LuaFunction = lua.globals().get("process_midi")?;
-        Ok(LuaProcessor { lua })
+        Self::new_with_running(script_path, Arc::new(AtomicBool::new(true)))
     }
-    
+
+    /// Loads a script with cancellation active during initialization and processing.
+    /// Initialization also has a two-second execution budget.
+    pub fn new_with_running(script_path: &str, running: Arc<AtomicBool>) -> Result<Self, Box<dyn std::error::Error>> {
+        let lua = Lua::new();
+        let script_content = fs::read_to_string(script_path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let loading_flag = running.clone();
+        lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+            if !loading_flag.load(Ordering::Relaxed) {
+                Err(LuaError::RuntimeError("Lua script interrupted: the flow was stopped".into()))
+            } else if std::time::Instant::now() >= deadline {
+                Err(LuaError::RuntimeError("Lua script initialization exceeded two seconds".into()))
+            } else {
+                Ok(VmState::Continue)
+            }
+        })?;
+        lua.load(&script_content).exec()?;
+        let _: LuaFunction = lua.globals().get("process_midi")?;
+        let processor = LuaProcessor { lua };
+        processor.stop_when_cleared(running)?;
+        Ok(processor)
+    }
+
     /// Interrupts a running script, for example one stuck in an endless loop,
     /// once `running` becomes false. The interrupted call returns an error.
     pub fn stop_when_cleared(&self, running: Arc<AtomicBool>) -> LuaResult<()> {
@@ -151,6 +165,17 @@ mod baseline_tests {
 #[cfg(test)]
 mod correctness_tests {
     use super::*;
+
+    #[test]
+    fn endless_initialization_has_an_execution_budget() {
+        let path = std::env::temp_dir().join(format!("mot-lua-budget-{}.lua", std::process::id()));
+        std::fs::write(&path, "while true do end").unwrap();
+        let begin = std::time::Instant::now();
+        let error = LuaProcessor::new(path.to_str().unwrap()).err().unwrap();
+        assert!(error.to_string().contains("initialization exceeded"), "{error}");
+        assert!(begin.elapsed() < std::time::Duration::from_secs(5));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn endless_scripts_are_interrupted_when_stopped() {
