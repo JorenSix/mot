@@ -1,5 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Scripts live at the workspace root, two levels above this crate.
+fn workspace_path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(relative)
+}
 
 #[test]
 fn documented_processor_commands_parse_without_midi_devices() {
@@ -10,7 +15,9 @@ fn documented_processor_commands_parse_without_midi_devices() {
         "scripts/velocity_filter.lua",
         "scripts/channel_router.lua",
     ] {
-        assert!(Path::new(script).is_file(), "missing documented script: {script}");
+        let script = workspace_path(script);
+        assert!(script.is_file(), "missing documented script: {}", script.display());
+        let script = script.to_str().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_mot"))
             .args(["midi_processor", "--script", script, "-v", "0", "1", "--help"])
             .output()

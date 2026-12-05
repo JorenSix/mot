@@ -198,6 +198,149 @@ impl MidiOut {
 
 }
 
+/// Selects a MIDI port by index, by name, or as a new virtual port (Unix only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortSelector {
+    Index(usize),
+    Name(String),
+    Virtual(String),
+}
+
+/// Finds a port by exact name, or else by case-insensitive substring.
+fn find_port_by_name(names: &[String], wanted: &str) -> Option<usize> {
+    names.iter().position(|name| name == wanted).or_else(|| {
+        let wanted = wanted.to_lowercase();
+        names.iter().position(|name| name.to_lowercase().contains(&wanted))
+    })
+}
+
+fn resolve_port(names: &[String], selector: &PortSelector, kind: &str) -> Result<usize, String> {
+    match selector {
+        PortSelector::Index(index) => {
+            if *index < names.len() {
+                Ok(*index)
+            } else {
+                Err(format!("MIDI {kind} port {index} is not available"))
+            }
+        }
+        PortSelector::Name(name) => find_port_by_name(names, name)
+            .ok_or_else(|| format!("MIDI {kind} port {name:?} is not available")),
+        PortSelector::Virtual(_) => unreachable!("virtual ports are not resolved"),
+    }
+}
+
+/// Names of the available MIDI input ports, in index order.
+pub fn input_port_names() -> Result<Vec<String>, String> {
+    let midi_in = MidiInput::new("mot port list")
+        .map_err(|error| format!("Could not initialize MIDI input: {error}"))?;
+    Ok(midi_in.ports().iter()
+        .map(|port| midi_in.port_name(port).unwrap_or_else(|_| "<unknown>".into()))
+        .collect())
+}
+
+/// Names of the available MIDI output ports, in index order.
+pub fn output_port_names() -> Result<Vec<String>, String> {
+    let midi_out = MidiOutput::new("mot port list")
+        .map_err(|error| format!("Could not initialize MIDI output: {error}"))?;
+    Ok(midi_out.ports().iter()
+        .map(|port| midi_out.port_name(port).unwrap_or_else(|_| "<unknown>".into()))
+        .collect())
+}
+
+/// An open MIDI input. Messages are delivered to the callback until it is dropped.
+pub struct MidiInConnection {
+    _connection: midir::MidiInputConnection<()>,
+}
+
+/// Opens a MIDI input without blocking. The callback receives the timestamp
+/// in microseconds and the message bytes on a MIDI backend thread.
+pub fn connect_input<F>(selector: &PortSelector, mut callback: F) -> Result<MidiInConnection, String>
+where
+    F: FnMut(u64, &[u8]) + Send + 'static,
+{
+    let mut midi_in = MidiInput::new("mot input")
+        .map_err(|error| format!("Could not initialize MIDI input: {error}"))?;
+    midi_in.ignore(Ignore::None);
+    let handler = move |time: u64, message: &[u8], _: &mut ()| callback(time, message);
+    let connection = match selector {
+        #[cfg(target_family = "unix")]
+        PortSelector::Virtual(name) => midi_in
+            .create_virtual(name, handler, ())
+            .map_err(|error| format!("Could not create virtual MIDI input {name:?}: {error}"))?,
+        #[cfg(not(target_family = "unix"))]
+        PortSelector::Virtual(_) => {
+            return Err("Virtual MIDI input is not supported on this platform".into())
+        }
+        _ => {
+            let ports = midi_in.ports();
+            let names: Vec<String> = ports.iter()
+                .map(|port| midi_in.port_name(port).unwrap_or_else(|_| "<unknown>".into()))
+                .collect();
+            let index = resolve_port(&names, selector, "input")?;
+            midi_in.connect(&ports[index], "mot-input", handler, ())
+                .map_err(|error| format!("Could not connect MIDI input: {error}"))?
+        }
+    };
+    Ok(MidiInConnection { _connection: connection })
+}
+
+impl MidiOut {
+    /// Opens a MIDI output selected by index, name or as a virtual port.
+    pub fn open(selector: &PortSelector) -> Result<MidiOut, String> {
+        let midi_out = MidiOutput::new("mot output")
+            .map_err(|error| format!("Could not initialize MIDI output: {error}"))?;
+        let connection = match selector {
+            #[cfg(target_family = "unix")]
+            PortSelector::Virtual(name) => midi_out
+                .create_virtual(name)
+                .map_err(|error| format!("Could not create virtual MIDI output {name:?}: {error}"))?,
+            #[cfg(not(target_family = "unix"))]
+            PortSelector::Virtual(_) => {
+                return Err("Virtual MIDI output is not supported on this platform".into())
+            }
+            _ => {
+                let ports = midi_out.ports();
+                let names: Vec<String> = ports.iter()
+                    .map(|port| midi_out.port_name(port).unwrap_or_else(|_| "<unknown>".into()))
+                    .collect();
+                let index = resolve_port(&names, selector, "output")?;
+                midi_out.connect(&ports[index], "mot-out")
+                    .map_err(|error| format!("Could not connect MIDI output: {error}"))?
+            }
+        };
+        Ok(MidiOut { conn_out: connection })
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn finds_ports_by_exact_name_before_substring() {
+        let names = vec!["IAC Driver Bus 10".to_string(), "IAC Driver Bus 1".to_string()];
+        assert_eq!(find_port_by_name(&names, "IAC Driver Bus 1"), Some(1));
+        assert_eq!(find_port_by_name(&names, "bus 10"), Some(0));
+        assert_eq!(find_port_by_name(&names, "missing"), None);
+    }
+
+    #[test]
+    fn resolves_indices_and_names() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(resolve_port(&names, &PortSelector::Index(1), "input"), Ok(1));
+        assert!(resolve_port(&names, &PortSelector::Index(2), "input").unwrap_err().contains("not available"));
+        assert_eq!(resolve_port(&names, &PortSelector::Name("b".into()), "output"), Ok(1));
+        assert!(resolve_port(&names, &PortSelector::Name("c".into()), "output").is_err());
+    }
+
+    #[test]
+    fn missing_ports_are_errors() {
+        // Works with or without a MIDI backend: either initialization or lookup fails.
+        assert!(connect_input(&PortSelector::Index(usize::MAX), |_, _| {}).is_err());
+        assert!(MidiOut::open(&PortSelector::Name("no such mot port".into())).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
