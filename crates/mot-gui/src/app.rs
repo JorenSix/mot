@@ -25,6 +25,8 @@ struct Running {
     events: Receiver<FlowEvent>,
 }
 
+type PendingReload = (u32, String, Receiver<Result<(), String>>);
+
 pub struct MotApp {
     snarl: Snarl<GuiNode>,
     state: EditorState,
@@ -34,7 +36,7 @@ pub struct MotApp {
     discovery: Discovery,
     last_discovery: Instant,
     title: String,
-    reloads: Vec<(u32, String, Receiver<Result<(), String>>)>,
+    reloads: Vec<PendingReload>,
 }
 
 fn style() -> SnarlStyle {
