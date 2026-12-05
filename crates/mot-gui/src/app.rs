@@ -12,9 +12,12 @@ use mot_flow::model::resolve_script;
 use mot_flow::{event_channel, Flow, FlowEvent, FlowEventReceiver, FlowHandle, NodeKind};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 200;
+/// Leave time for drawing and input even when producers keep the queue busy.
+const EVENTS_PER_FRAME: usize = 256;
 /// Wait after the last edit before restarting, so typing a name restarts once.
 const LIVE_EDIT_DELAY: Duration = Duration::from_millis(700);
 
@@ -174,16 +177,23 @@ impl MotApp {
     fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.handle.stop();
-            self.drain_events(&running.events);
+            // Workers have stopped producing; preserve their final errors too.
+            for event in running.events.try_iter() {
+                self.handle_event(event);
+            }
             self.info("Flow stopped");
         }
         self.state.running = false;
     }
 
-    fn drain_events(&mut self, events: &FlowEventReceiver) {
-        for event in events.try_iter().collect::<Vec<_>>() {
+    /// Returns true if the batch filled; more events may still be queued.
+    fn drain_events(&mut self, events: impl Iterator<Item = FlowEvent>) -> bool {
+        let mut count = 0;
+        for event in events.take(EVENTS_PER_FRAME) {
             self.handle_event(event);
+            count += 1;
         }
+        count == EVENTS_PER_FRAME
     }
 
     fn handle_event(&mut self, event: FlowEvent) {
@@ -211,18 +221,21 @@ impl MotApp {
     /// Reads runtime events and activity counters; notices when every node stopped.
     fn poll_runtime(&mut self) {
         let Some(running) = self.running.take() else { return };
-        self.drain_events(&running.events);
+        // Snapshot before draining so a worker finishing just after an empty
+        // drain cannot cause its final error to be discarded.
+        let workers_running = running.handle.is_running();
+        let batch_full = self.drain_events(running.events.try_iter());
         let now = Instant::now();
         let ids: Vec<u32> = self.snarl.nodes().map(|node| node.id).collect();
         for id in ids {
             let count = running.handle.activity(id);
             self.state.status(id).set_activity(count, now);
         }
-        if running.handle.is_running() {
+        // Keep finished workers until their final events have been displayed.
+        if workers_running || batch_full {
             self.running = Some(running);
         } else {
             running.handle.stop();
-            self.drain_events(&running.events);
             self.state.running = false;
             self.info("All nodes stopped");
         }
@@ -422,5 +435,60 @@ impl eframe::App for MotApp {
     fn on_exit(&mut self) {
         self.stop();
         self.discovery.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> MotApp {
+        MotApp {
+            snarl: Snarl::new(),
+            state: EditorState::default(),
+            path: None,
+            running: None,
+            log: VecDeque::new(),
+            discovery: Discovery::default(),
+            last_discovery: Instant::now(),
+            title: String::new(),
+            reloads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn event_backlog_is_processed_in_batches_without_losing_final_errors() {
+        let mut app = app();
+        let (sender, events) = channel();
+        for _ in 0..EVENTS_PER_FRAME * 2 {
+            sender.send(FlowEvent::Started { node: 1 }).unwrap();
+        }
+        sender.send(FlowEvent::Error { node: 1, message: "final failure".into() }).unwrap();
+        drop(sender);
+        assert!(app.drain_events(events.try_iter()));
+        assert!(app.state.status(1).error.is_none());
+        assert!(app.drain_events(events.try_iter()));
+        assert!(!app.drain_events(events.try_iter()));
+        assert_eq!(app.state.status(1).error.as_deref(), Some("final failure"));
+    }
+
+    #[test]
+    fn finished_runtime_preserves_its_final_error() {
+        let mut app = app();
+        let mut flow = Flow::new();
+        let node = flow.add(NodeKind::LuaProcessor { script: "/missing-mot-test-script.lua".into() });
+        let (sender, events) = event_channel();
+        let handle = mot_flow::start(&flow, sender).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.is_running() {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.running = Some(Running { handle, events });
+        app.state.running = true;
+        app.poll_runtime();
+        assert!(app.state.status(node).error.as_deref().unwrap().contains("could not load"));
+        assert!(app.running.is_none());
+        assert!(!app.state.running);
     }
 }
