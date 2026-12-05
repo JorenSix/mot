@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="190" viewBox="14 -24 320 190" role="img" aria-labelledby="title desc">
+  <title id="title">mot signal moth</title>
+  <desc id="desc">A wide-winged moth with an audio waveform folded into each wing and five amber MIDI pins on its thorax. A copper contour follows the lower wings and tail to form an M.</desc>
+  <style>
+    .wing { fill: #123b40; stroke: #329c99; }
+    .trace { fill: none; stroke: #7de1cd; }
+    .gold { fill: #f3bb69; }
+  </style>
+  <defs>
+    <g id="wing" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Rounded hindwing with a scalloped edge and crescent marking. -->
+      <path fill="#efb967" stroke="#75553c" stroke-width="1.8" d="M151 87 C133 76 94 76 79 94 C66 108 70 126 80 130 Q82 136 89 135 Q93 142 101 139 Q109 145 116 140 Q126 141 134 132 Q145 120 152 103 Z"/>
+      <path fill="#194348" d="M128 99 C113 96 94 104 90 117 Q88 124 96 128 Q102 131 111 128 C101 128 99 123 103 116 Q112 106 128 103 Z"/>
+      <path d="M80 114 Q84 101 102 95 M114 133 Q131 123 140 106" stroke="#9c713e" stroke-width="1.5" fill="none"/>
+      <!-- The leading edge lifts toward the tip; the trailing edge folds over the hindwing. -->
+      <path class="wing" stroke-width="2.4" d="M151 77 C125 61 85 32 19 18 C25 30 24 49 34 68 C46 91 61 100 82 101 C105 103 135 96 152 88 Z"/>
+      <path class="trace" stroke-width="1.8" d="M30 28 Q80 42 129 75 M41 65 Q54 81 72 88 M62 43 L76 57"/>
+      <path class="trace" stroke-width="2.6" d="M44 50 Q53 56 65 61 L72 58 L80 76 L88 65 L95 75 Q115 84 138 84"/>
+    </g>
+  </defs>
+  <g transform="rotate(15 160 90)">
+    <use href="#wing"/>
+    <use href="#wing" transform="translate(320 0) scale(-1 1)"/>
+    <g fill="none" stroke="#329c99" stroke-width="3" stroke-linecap="round">
+      <path d="M156 68 Q151 46 131 35 M164 68 Q169 46 189 35 M146 46 L145 38 M174 46 L175 38"/>
+    </g>
+    <path class="wing" stroke-width="2.4" d="M160 63 C168 63 174 75 174 86 Q173 114 160 148 Q147 114 146 86 C146 75 152 63 160 63 Z"/>
+    <!-- Follow the hindwing margins and the abdomen as a single M. -->
+    <path d="M116 140 Q126 141 134 132 Q142 122 148 109 Q152 129 160 148 Q168 129 172 109 Q178 122 186 132 Q194 141 204 140"
+          fill="none" stroke="#cf643e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <g class="gold">
+      <circle cx="151.5" cy="85" r="2"/><circle cx="154" cy="78.5" r="2"/>
+      <circle cx="160" cy="76" r="2"/><circle cx="166" cy="78.5" r="2"/><circle cx="168.5" cy="85" r="2"/>
+    </g>
+    <path class="trace" stroke-width="2" stroke-linecap="round" d="M155 103 Q160 106 165 103 M157 114 Q160 116 163 114"/>
+  </g>
+</svg>

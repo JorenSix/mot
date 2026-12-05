@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="misc/mot-moth.svg" width="280" alt="mot moth with waveform wings and five MIDI pins">
+</p>
+
 ![mot build](https://github.com/JorenSix/mot/actions/workflows/build.yml/badge.svg "Build mot")
 
 
