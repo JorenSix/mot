@@ -1,0 +1,20 @@
+[package]
+name = "mot-cli"
+description = "mot - MIDI and OSC Tools (command line)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mot"
+path = "src/main.rs"
+
+[dependencies]
+mot-core.workspace = true
+mot-flow.workspace = true
+rosc.workspace = true
+clap.workspace = true
+ctrlc.workspace = true

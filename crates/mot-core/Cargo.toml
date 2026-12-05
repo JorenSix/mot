@@ -1,0 +1,16 @@
+[package]
+name = "mot-core"
+description = "mot building blocks: MIDI and OSC I/O, Lua MIDI processing, mDNS and MIDI/OSC bridges"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+midir.workspace = true
+rosc.workspace = true
+mdns-sd.workspace = true
+hostname.workspace = true
+mlua.workspace = true

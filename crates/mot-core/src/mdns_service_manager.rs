@@ -32,9 +32,13 @@ impl MdnsService {
     /// * `address` - The actual bound IPv4 address and port
     /// 
     /// # Example
-    /// ```
+    /// ```no_run
+    /// # use mot_core::mdns_service_manager::MdnsService;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut mdns = MdnsService::new()?;
     /// mdns.register("my-device", "_http._tcp", "0.0.0.0:8080".parse()?)?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn register(
         &mut self,

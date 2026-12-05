@@ -1,16 +1,14 @@
-mod mdns_service_manager;
-mod midi_io;
-mod osc_io;
-mod lua_processor;
+
+mod run;
 
 use clap::{Arg, Command};
-use osc_io::OscSender;
+use mot_core::bridge::{is_host_with_port, midi_to_osc_args, parse_osc_line, OscToMidi};
+use mot_core::osc_io::OscSender;
+use mot_core::{lua_processor, mdns_service_manager, midi_io, osc_io};
 use std::io::{self, BufRead};
-use std::net::{SocketAddrV4, UdpSocket};
-use std::str::FromStr;
+use std::net::UdpSocket;
 
 use rosc::OscPacket;
-use rosc::OscType;
 
 use std::sync::Mutex;
 
@@ -97,106 +95,6 @@ impl MidiEcho {
     }
 }
 
-struct OscToMidi<F> {
-    send_midi: F,
-    verbose: bool,
-    osc_path_address: String,
-}
-
-impl<F> OscToMidi<F>
-where
-    F: FnMut(&[u8]) -> Result<(), String>,
-{
-    fn forward_osc_packet_to_midi(&mut self, packet: OscPacket) -> u32 {
-        match packet {
-            OscPacket::Message(msg) => {
-                if msg.addr == self.osc_path_address {
-                    if self.verbose {
-                        println!("OSC msg received: {:?}", msg);
-                    }
-                    match osc_midi_bytes(&msg.args) {
-                        Some(midi_data) => {
-                            if let Err(error) = (self.send_midi)(&midi_data) {
-                                eprintln!("{error}");
-                                return 1;
-                            }
-                        }
-                        None if self.verbose => eprintln!("Ignored invalid MIDI byte arguments"),
-                        None => {}
-                    }
-                } else if self.verbose {
-                    println!("Ignored message on OSC address: {:?}", msg.addr.as_str());
-                }
-            }
-            OscPacket::Bundle(bundle) => {
-                println!("OSC Bundle: {:?}", bundle);
-            }
-        }
-        0
-    }
-}
-
-fn osc_midi_bytes(args: &[OscType]) -> Option<Vec<u8>> {
-    if args.is_empty() {
-        return None;
-    }
-    args.iter().map(|arg| match arg {
-        OscType::Int(value) => u8::try_from(*value).ok(),
-        _ => None,
-    }).collect()
-}
-
-#[cfg(test)]
-mod osc_bridge_tests {
-    use super::*;
-
-    fn message(path: &str, args: Vec<OscType>) -> OscPacket {
-        OscPacket::Message(rosc::OscMessage {
-            addr: path.to_string(),
-            args,
-        })
-    }
-
-    #[test]
-    fn bridge_preserves_order_and_filters_invalid_messages() {
-        let mut sent = Vec::new();
-        {
-            let mut bridge = OscToMidi {
-                send_midi: |bytes: &[u8]| {
-                    sent.push(bytes.to_vec());
-                    Ok(())
-                },
-                verbose: false,
-                osc_path_address: "/midi".into(),
-            };
-            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(144), OscType::Int(60), OscType::Int(100)])), 0);
-            assert_eq!(bridge.forward_osc_packet_to_midi(message("/other", vec![OscType::Int(1)])), 0);
-            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(1), OscType::Int(256)])), 0);
-            assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(128), OscType::Int(60), OscType::Int(0)])), 0);
-        }
-        assert_eq!(sent, vec![vec![144, 60, 100], vec![128, 60, 0]]);
-    }
-
-    #[test]
-    fn bridge_stops_on_midi_send_failure() {
-        let mut bridge = OscToMidi {
-            send_midi: |_: &[u8]| Err("send failed".to_string()),
-            verbose: false,
-            osc_path_address: "/midi".into(),
-        };
-        assert_eq!(bridge.forward_osc_packet_to_midi(message("/midi", vec![OscType::Int(144)])), 1);
-    }
-
-    #[test]
-    fn rejects_invalid_messages_as_a_unit() {
-        assert_eq!(osc_midi_bytes(&[OscType::Int(0), OscType::Int(255)]), Some(vec![0, 255]));
-        assert_eq!(osc_midi_bytes(&[]), None);
-        assert_eq!(osc_midi_bytes(&[OscType::Int(144), OscType::Int(256)]), None);
-        assert_eq!(osc_midi_bytes(&[OscType::Int(-1)]), None);
-        assert_eq!(osc_midi_bytes(&[OscType::Int(144), OscType::Float(1.0)]), None);
-    }
-}
-
 struct MidiToOsc {
     osc_sender: osc_io::OscSender,
     midi_in: midi_io::MidiIn,
@@ -231,10 +129,7 @@ impl MidiToOsc {
                 if self.verbose {
                     println!("{} {:?}", time_stamp, message);
                 }
-                let osc_args = message
-                    .iter()
-                    .map(|&x| OscType::Int(x.into()))
-                    .collect::<Vec<_>>();
+                let osc_args = midi_to_osc_args(message);
                 record_callback_error(
                     self.osc_sender.send(self.osc_path_address.to_string(), osc_args),
                     &callback_failure,
@@ -317,16 +212,6 @@ impl LuaMidiProcessor {
     }
 }
 
-fn is_host_with_port(v: &str) -> Result<String, String> {
-    let addr = SocketAddrV4::from_str(v);
-    match addr {
-        Ok(_addr) => return Ok(String::from(v)),
-        Err(_e) => Err(String::from(
-            "Expects a valid IPv4 address with UDP port: xxx.xxx.xxx.xxx:port",
-        )),
-    }
-}
-
 fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBool>) {
     let (sender, receiver) = std::sync::mpsc::sync_channel(64);
     thread::spawn(move || {
@@ -348,47 +233,13 @@ fn osc_send(osc_target_host_address: &str, verbose: bool, running: Arc<AtomicBoo
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let mut tokens: Vec<&str> = line.split_whitespace().collect();
-
         // do not send empty messages
-        if tokens.len() == 0 {
+        let Some((osc_method, osc_args)) = parse_osc_line(&line) else {
             if verbose {
                 print!("Empty message; nothing send\n");
             }
             continue;
-        }
-
-        // else
-
-        // check if the first token is a valid osc method (starts with '/')
-        let osc_method = match tokens.get(0) {
-            Some(v) => {
-                if v.starts_with('/') {
-                    v.to_string()
-                } else {
-                    format!("/{}", v)
-                }
-            }
-            None => {
-                println!("No OSC method provided");
-                continue;
-            }
         };
-
-        // remove the first token
-        tokens.remove(0);
-
-        let mut osc_args: Vec<OscType> = Vec::new();
-
-        for token in tokens {
-            if let Ok(int) = token.parse::<i32>() {
-                osc_args.push(OscType::Int(int));
-            } else if let Ok(float) = token.parse::<f32>() {
-                osc_args.push(OscType::Float(float));
-            } else {
-                osc_args.push(OscType::String(token.to_string()));
-            }
-        }
 
         osc_sender.send(osc_method.to_string(), osc_args.clone()).unwrap_or_else(midi_error);
 
@@ -594,6 +445,18 @@ fn main() {
                 .long("script")
                 .required_unless_present("list")
                 .help("Path to the Lua script file"))
+        )
+        .subcommand(Command::new("run")
+            .about("Run a flow file saved by mot-gui (JSON)")
+            .arg(Arg::new("verbose")
+                .short('v')
+                .num_args(0)
+                .required(false)
+                .help("print debug information verbosely"))
+            .arg(Arg::new("flow")
+                .required(true)
+                .value_name("flow.json")
+                .help("Path to the flow file"))
         ).get_matches();
     
     let running = setup_interrupt_handler();
@@ -738,5 +601,13 @@ fn main() {
                 processor.process_midi(running.clone());
             }
         }
+    }
+
+    if let Some(sub_matches) = matches.subcommand_matches("run") {
+        let flow_path = sub_matches.get_one::<String>("flow").unwrap();
+        let verbose =
+            sub_matches.value_source("verbose") == Some(clap::parser::ValueSource::CommandLine);
+        let code = run::run_flow(std::path::Path::new(flow_path), verbose, running.clone());
+        std::process::exit(code);
     }
 }

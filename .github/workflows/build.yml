@@ -15,9 +15,17 @@ jobs:
         with:
           toolchain: 1.100.1
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --workspace
+      - name: Smoke test
+        shell: bash
+        run: |
+          target/release/mot --version
+          target/release/mot-gui --version
 
   audit:
     name: Dependency advisory scan

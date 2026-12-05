@@ -1,7 +1,7 @@
 name: Release mot
 
-# Release by pushing a tag (git push origin v1.0.0) or by running this
-# workflow manually: gh workflow run release.yml -f tag=v1.0.0
+# Release by pushing a tag (git push origin v1.1.0) or by running this
+# workflow manually: gh workflow run release.yml -f tag=v1.1.0
 # A manual run creates the tag at the selected commit when it does not exist.
 
 on:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release, e.g. v1.0.0 (must match the version in Cargo.toml)'
+        description: 'Tag to release, e.g. v1.1.0 (must match the version in Cargo.toml)'
         required: true
         type: string
 
@@ -66,31 +66,39 @@ jobs:
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             smoke: true
+            gui: true
           - os_name: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             smoke: true
+            gui: true
           - os_name: linux-armv7
             runner: ubuntu-latest
             target: armv7-unknown-linux-gnueabihf
             cross: true
             smoke: false
+            # No GUI for the Raspberry Pi: cross-building the GUI stack is fragile.
+            gui: false
           - os_name: macos-aarch64
             runner: macos-latest
             target: aarch64-apple-darwin
             smoke: true
+            gui: true
           - os_name: macos-x86_64
             runner: macos-latest
             target: x86_64-apple-darwin
             smoke: false
+            gui: true
           - os_name: windows-x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             smoke: true
+            gui: true
           - os_name: windows-aarch64
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             smoke: true
+            gui: true
     defaults:
       run:
         shell: bash
@@ -108,6 +116,12 @@ jobs:
         if: runner.os == 'Linux' && !matrix.cross
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
 
+      - name: Install GUI libraries
+        if: runner.os == 'Linux' && matrix.gui
+        run: |
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@cross
@@ -115,35 +129,48 @@ jobs:
       - name: Build
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --locked --release --target ${{ matrix.target }}
+            cross build --locked --release -p mot-cli --target ${{ matrix.target }}
+          elif [ "${{ matrix.gui }}" = "true" ]; then
+            cargo build --locked --release -p mot-cli -p mot-gui --target ${{ matrix.target }}
           else
-            cargo build --locked --release --target ${{ matrix.target }}
+            cargo build --locked --release -p mot-cli --target ${{ matrix.target }}
           fi
 
-      - name: Locate binary
+      - name: Locate binaries
         id: bin
         run: |
-          EXE=mot
-          if [ "${{ runner.os }}" = "Windows" ]; then EXE=mot.exe; fi
-          echo "path=target/${{ matrix.target }}/release/$EXE" >> "$GITHUB_OUTPUT"
-          echo "name=$EXE" >> "$GITHUB_OUTPUT"
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=.exe; fi
+          echo "cli=target/${{ matrix.target }}/release/mot$EXT" >> "$GITHUB_OUTPUT"
+          echo "gui=target/${{ matrix.target }}/release/mot-gui$EXT" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test
         if: matrix.smoke
         run: |
-          "${{ steps.bin.outputs.path }}" --version
-          "${{ steps.bin.outputs.path }}" --help
+          "${{ steps.bin.outputs.cli }}" --version
+          "${{ steps.bin.outputs.cli }}" --help
+          if [ "${{ matrix.gui }}" = "true" ]; then
+            "${{ steps.bin.outputs.gui }}" --version
+            "${{ steps.bin.outputs.gui }}" --help
+          fi
 
       - name: Package
         run: |
-          STAGE="mot-${{ matrix.os_name }}"
-          mkdir -p "$STAGE" dist
-          cp "${{ steps.bin.outputs.path }}" README.md LICENSE "$STAGE/"
-          cp -R scripts "$STAGE/scripts"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a "dist/$STAGE.zip" "$STAGE" >/dev/null
-          else
-            tar -czf "dist/$STAGE.tar.gz" "$STAGE"
+          mkdir -p dist
+          package() {
+            STAGE="$1-${{ matrix.os_name }}"
+            mkdir -p "$STAGE"
+            cp "$2" README.md LICENSE "$STAGE/"
+            cp -R scripts "$STAGE/scripts"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              7z a "dist/$STAGE.zip" "$STAGE" >/dev/null
+            else
+              tar -czf "dist/$STAGE.tar.gz" "$STAGE"
+            fi
+          }
+          package mot "${{ steps.bin.outputs.cli }}"
+          if [ "${{ matrix.gui }}" = "true" ]; then
+            package mot-gui "${{ steps.bin.outputs.gui }}"
           fi
           ls -l dist
 
@@ -194,9 +221,9 @@ jobs:
               echo "Initial release of mot, MIDI and OSC Tools."
             fi
             echo
-            echo "Each archive contains the \`mot\` executable, the example Lua processor scripts, README and license."
+            echo "There are two archives per platform: \`mot-<platform>\` contains the \`mot\` command line executable and \`mot-gui-<platform>\` contains the \`mot-gui\` node editor. Both contain the example Lua processor scripts, README and license."
             echo
-            echo "**Supported Platforms:** Linux (x64/ARM64/ARMv7), macOS (Intel/Apple Silicon), Windows (x64/ARM64)"
+            echo "**Supported Platforms:** Linux (x64/ARM64/ARMv7), macOS (Intel/Apple Silicon), Windows (x64/ARM64). \`mot-gui\` is not built for Linux ARMv7."
           } > release_notes.md
           cat release_notes.md
 

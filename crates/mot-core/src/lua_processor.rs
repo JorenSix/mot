@@ -1,5 +1,8 @@
 use mlua::prelude::*;
+use mlua::{HookTriggers, VmState};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub struct LuaProcessor {
     lua: Lua,
@@ -20,6 +23,18 @@ impl LuaProcessor {
         Ok(LuaProcessor { lua })
     }
     
+    /// Interrupts a running script, for example one stuck in an endless loop,
+    /// once `running` becomes false. The interrupted call returns an error.
+    pub fn stop_when_cleared(&self, running: Arc<AtomicBool>) -> LuaResult<()> {
+        self.lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+            if running.load(Ordering::Relaxed) {
+                Ok(VmState::Continue)
+            } else {
+                Err(LuaError::RuntimeError("Lua script interrupted: the flow was stopped".into()))
+            }
+        })
+    }
+
     /// Process a MIDI message through the Lua script
     /// Returns a vector of processed MIDI messages (can be empty, single, or multiple messages)
     pub fn process_message(&self, message: &[u8]) -> LuaResult<Vec<Vec<u8>>> {
@@ -100,7 +115,7 @@ mod baseline_tests {
             "chord_generator.lua", "example_processor.lua", "passthrough.lua",
             "test.lua", "velocity_filter.lua",
         ] {
-            let path = format!("scripts/{name}");
+            let path = format!("{}/../../scripts/{name}", env!("CARGO_MANIFEST_DIR"));
             let processor = LuaProcessor::new(&path).unwrap();
             assert_eq!(processor.lua.globals().get::<String>("_VERSION").unwrap(), "Lua 5.4");
             for message in [&[0x90, 60, 100][..], &[0x80, 60, 0], &[0xb0, 80, 64]] {
@@ -111,13 +126,13 @@ mod baseline_tests {
 
     #[test]
     fn passthrough_preserves_midi_message() {
-        let processor = LuaProcessor::new("scripts/passthrough.lua").unwrap();
+        let processor = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/passthrough.lua")).unwrap();
         assert_eq!(processor.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
     }
 
     #[test]
     fn chord_script_generates_notes_and_releases() {
-        let processor = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        let processor = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/chord_generator.lua")).unwrap();
         let on = processor.process_message(&[0x90, 60, 100]).unwrap();
         let off = processor.process_message(&[0x80, 60, 0]).unwrap();
         assert_eq!(on.len(), 3);
@@ -128,7 +143,7 @@ mod baseline_tests {
 
     #[test]
     fn velocity_filter_drops_quiet_note() {
-        let processor = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        let processor = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/velocity_filter.lua")).unwrap();
         assert!(processor.process_message(&[0x90, 60, 10]).unwrap().is_empty());
     }
 }
@@ -136,6 +151,21 @@ mod baseline_tests {
 #[cfg(test)]
 mod correctness_tests {
     use super::*;
+
+    #[test]
+    fn endless_scripts_are_interrupted_when_stopped() {
+        let p = processor("function process_midi(m) while true do end end");
+        let running = Arc::new(AtomicBool::new(true));
+        p.stop_when_cleared(running.clone()).unwrap();
+        let flag = running.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            flag.store(false, Ordering::SeqCst);
+        });
+        let error = p.process_message(&[144, 60, 100]).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        stopper.join().unwrap();
+    }
 
     fn processor(script: &str) -> LuaProcessor {
         let lua = Lua::new();
@@ -166,17 +196,17 @@ mod correctness_tests {
 
     #[test]
     fn release_and_channel_behavior() {
-        let filter = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        let filter = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/velocity_filter.lua")).unwrap();
         assert_eq!(filter.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
         assert_eq!(filter.process_message(&[0x80, 60, 0]).unwrap(), vec![vec![0x80, 60, 0]]);
-        let router = LuaProcessor::new("scripts/channel_router.lua").unwrap();
+        let router = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/channel_router.lua")).unwrap();
         assert_eq!(router.process_message(&[0xf0, 1, 0xf7]).unwrap(), vec![vec![0xf0, 1, 0xf7]]);
         assert_eq!(router.process_message(&[0x90, 60, 1]).unwrap(), vec![vec![0x95, 60, 1]]);
     }
 
     #[test]
     fn chords_track_channels_and_overlapping_notes() {
-        let p = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        let p = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/chord_generator.lua")).unwrap();
         p.process_message(&[0x90, 60, 100]).unwrap();
         p.process_message(&[0x91, 60, 100]).unwrap();
         p.process_message(&[0x90, 64, 100]).unwrap();
@@ -188,7 +218,7 @@ mod correctness_tests {
 
     #[test]
     fn overlapping_chords_emit_one_attack_and_release_per_pitch() {
-        let p = LuaProcessor::new("scripts/chord_generator.lua").unwrap();
+        let p = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/chord_generator.lua")).unwrap();
         let first = p.process_message(&[0x90, 60, 100]).unwrap();
         let second = p.process_message(&[0x90, 64, 100]).unwrap();
         assert!(first.contains(&vec![0x90, 64, 100]));
@@ -199,7 +229,7 @@ mod correctness_tests {
 
     #[test]
     fn repeated_arpeggiator_notes_are_balanced() {
-        let p = LuaProcessor::new("scripts/arpeggiator.lua").unwrap();
+        let p = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/arpeggiator.lua")).unwrap();
         assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
         assert!(p.process_message(&[0x90, 60, 100]).unwrap().is_empty());
         assert!(p.process_message(&[0x80, 60, 0]).unwrap().is_empty());
@@ -208,7 +238,7 @@ mod correctness_tests {
 
     #[test]
     fn velocity_filter_matches_attacks_and_releases() {
-        let p = LuaProcessor::new("scripts/velocity_filter.lua").unwrap();
+        let p = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/velocity_filter.lua")).unwrap();
         assert!(p.process_message(&[0x90, 60, 20]).unwrap().is_empty());
         assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
         assert!(p.process_message(&[0x80, 60, 0]).unwrap().is_empty());
@@ -223,7 +253,7 @@ mod correctness_tests {
 
     #[test]
     fn arpeggiator_releases_played_notes() {
-        let p = LuaProcessor::new("scripts/arpeggiator.lua").unwrap();
+        let p = LuaProcessor::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/arpeggiator.lua")).unwrap();
         assert_eq!(p.process_message(&[0x90, 60, 100]).unwrap(), vec![vec![0x90, 60, 100]]);
         assert_eq!(p.process_message(&[0x90, 64, 100]).unwrap(), vec![vec![0x90, 64, 100]]);
         assert_eq!(p.process_message(&[0x90, 60, 0]).unwrap(), vec![vec![0x80, 60, 0]]);
