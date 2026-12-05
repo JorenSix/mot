@@ -3,6 +3,9 @@
 //! Nodes with inputs stop once every upstream node has stopped.
 
 use crate::model::{Flow, NodeKind};
+use crate::events::FlowEventSender;
+#[cfg(test)]
+use crate::events::{event_channel, FlowEventReceiver};
 use crate::validate::{validate, FlowError};
 use mot_core::bridge::{describe_osc_packet, midi_to_osc_args, osc_midi_bytes, parse_osc_line};
 use mot_core::lua_processor::LuaProcessor;
@@ -13,10 +16,14 @@ use rosc::{OscMessage, OscPacket};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Each downstream node retains at most this many pending messages.
+/// New messages are dropped when full; MIDI callbacks never wait for consumers.
+const INPUT_CAPACITY: usize = 256;
 
 const POLL: Duration = Duration::from_millis(50);
 /// How long `stop` waits for workers. A worker blocked in a call that cannot
@@ -59,7 +66,7 @@ pub enum FlowEvent {
 /// Sends to every downstream node and counts what the node produced.
 #[derive(Clone)]
 struct Outputs {
-    targets: Vec<Sender<Message>>,
+    targets: Vec<SyncSender<Message>>,
     count: Arc<AtomicU64>,
 }
 
@@ -69,9 +76,9 @@ impl Outputs {
         if let Some((last, rest)) = self.targets.split_last() {
             for target in rest {
                 // A stopped downstream node is not an error for this node.
-                let _ = target.send(message.clone());
+                let _ = target.try_send(message.clone());
             }
-            let _ = last.send(message);
+            let _ = last.try_send(message);
         }
     }
 }
@@ -83,7 +90,7 @@ struct Worker {
     input: Option<Receiver<Message>>,
     outputs: Outputs,
     trigger: Option<Receiver<()>>,
-    events: Sender<FlowEvent>,
+    events: FlowEventSender,
     running: Arc<AtomicBool>,
 }
 
@@ -91,14 +98,15 @@ struct Worker {
 pub struct FlowHandle {
     running: Arc<AtomicBool>,
     workers: Vec<(u32, JoinHandle<()>)>,
-    triggers: HashMap<u32, Sender<()>>,
+    triggers: HashMap<u32, SyncSender<()>>,
     activity: HashMap<u32, Arc<AtomicU64>>,
 }
 
 impl FlowHandle {
-    /// Sends the message of a Manual node. Returns false for other nodes.
+    /// Queues a Manual node message. At most one trigger may be pending.
+    /// Returns false for other nodes, stopped nodes, or an already full queue.
     pub fn trigger(&self, node: u32) -> bool {
-        self.triggers.get(&node).is_some_and(|trigger| trigger.send(()).is_ok())
+        self.triggers.get(&node).is_some_and(|trigger| trigger.try_send(()).is_ok())
     }
 
     /// Messages the node has received (sinks) or produced (all other nodes).
@@ -141,14 +149,14 @@ impl Drop for FlowHandle {
 }
 
 /// Validates and starts a flow.
-pub fn start(flow: &Flow, events: Sender<FlowEvent>) -> Result<FlowHandle, Vec<FlowError>> {
+pub fn start(flow: &Flow, events: FlowEventSender) -> Result<FlowHandle, Vec<FlowError>> {
     start_with_flag(flow, events, Arc::new(AtomicBool::new(true)))
 }
 
 /// Starts a flow that also stops when `running` is cleared, for example by Ctrl+C.
 pub fn start_with_flag(
     flow: &Flow,
-    events: Sender<FlowEvent>,
+    events: FlowEventSender,
     running: Arc<AtomicBool>,
 ) -> Result<FlowHandle, Vec<FlowError>> {
     let errors = validate(flow);
@@ -156,13 +164,13 @@ pub fn start_with_flag(
         return Err(errors);
     }
 
-    let mut inputs: HashMap<u32, (Sender<Message>, Receiver<Message>)> = HashMap::new();
+    let mut inputs: HashMap<u32, (SyncSender<Message>, Receiver<Message>)> = HashMap::new();
     for node in &flow.nodes {
         if !node.kind.inputs().is_empty() {
-            inputs.insert(node.id, channel());
+            inputs.insert(node.id, sync_channel(INPUT_CAPACITY));
         }
     }
-    let mut targets: HashMap<u32, Vec<Sender<Message>>> = HashMap::new();
+    let mut targets: HashMap<u32, Vec<SyncSender<Message>>> = HashMap::new();
     for edge in &flow.edges {
         let sender = inputs[&edge.to.node].0.clone();
         targets.entry(edge.from.node).or_default().push(sender);
@@ -179,7 +187,7 @@ pub fn start_with_flag(
         let count = Arc::new(AtomicU64::new(0));
         handle.activity.insert(node.id, count.clone());
         let trigger = if node.kind.is_manual() {
-            let (sender, receiver) = channel();
+            let (sender, receiver) = sync_channel(1);
             handle.triggers.insert(node.id, sender);
             Some(receiver)
         } else {
@@ -429,6 +437,45 @@ mod tests {
         format!("{}/../../scripts/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
+    #[test]
+    fn full_downstream_drops_new_messages_without_blocking_other_targets() {
+        let (slow, slow_receiver) = sync_channel(INPUT_CAPACITY);
+        let (fast, fast_receiver) = sync_channel(INPUT_CAPACITY);
+        let output = Outputs {
+            targets: vec![slow, fast],
+            count: Arc::new(AtomicU64::new(0)),
+        };
+        let message = Message::Midi(vec![0x90, 60, 127]);
+        for _ in 0..INPUT_CAPACITY {
+            output.send(message.clone());
+            assert_eq!(fast_receiver.try_recv().unwrap(), message);
+        }
+        // A full first target must neither block nor prevent delivery to others.
+        for _ in 0..10_000 {
+            output.send(message.clone());
+            assert_eq!(fast_receiver.try_recv().unwrap(), message);
+        }
+        assert_eq!(slow_receiver.try_iter().count(), INPUT_CAPACITY);
+        output.send(message.clone());
+        assert_eq!(slow_receiver.try_recv().unwrap(), message);
+    }
+
+    #[test]
+    fn manual_trigger_queue_rejects_repeated_pending_triggers() {
+        let (sender, receiver) = sync_channel(1);
+        let handle = FlowHandle {
+            running: Arc::new(AtomicBool::new(true)),
+            workers: Vec::new(),
+            triggers: HashMap::from([(1, sender)]),
+            activity: HashMap::new(),
+        };
+        assert!(handle.trigger(1));
+        assert!(!handle.trigger(1));
+        assert!(!handle.trigger(99));
+        receiver.try_recv().unwrap();
+        assert!(handle.trigger(1));
+    }
+
     /// A UDP socket the flow can send OSC to.
     fn osc_sink() -> (UdpSocket, String) {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -446,12 +493,12 @@ mod tests {
     /// Flow events seen by a test. Events that do not match one wait stay
     /// available for later waits, so the order in which nodes start is irrelevant.
     struct Events {
-        receiver: Receiver<FlowEvent>,
+        receiver: FlowEventReceiver,
         seen: Vec<FlowEvent>,
     }
 
-    fn events() -> (Sender<FlowEvent>, Events) {
-        let (sender, receiver) = channel();
+    fn events() -> (FlowEventSender, Events) {
+        let (sender, receiver) = event_channel();
         (sender, Events { receiver, seen: Vec::new() })
     }
 

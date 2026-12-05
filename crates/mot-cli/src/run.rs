@@ -1,10 +1,10 @@
 //! `mot run flow.json`: runs a saved flow without the GUI.
 
-use mot_flow::{FlowEvent, Flow};
+use mot_flow::{event_channel, FlowEvent, Flow};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ pub fn run_flow(path: &Path, verbose: bool, running: Arc<AtomicBool>) -> i32 {
     let titles: HashMap<u32, &str> = flow.nodes.iter().map(|node| (node.id, node.kind.title())).collect();
     let name = |node: u32| format!("node {node} ({})", titles.get(&node).copied().unwrap_or("?"));
 
-    let (sender, events) = channel();
+    let (sender, events) = event_channel();
     let handle = match mot_flow::start_with_flag(&flow.resolved(Some(path)), sender, running) {
         Ok(handle) => handle,
         Err(errors) => {

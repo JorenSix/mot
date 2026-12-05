@@ -9,10 +9,9 @@ use egui_snarl::Snarl;
 use mot_core::lua_processor::LuaProcessor;
 use mot_core::midi_io;
 use mot_flow::model::resolve_script;
-use mot_flow::{Flow, FlowEvent, FlowHandle, NodeKind};
+use mot_flow::{event_channel, Flow, FlowEvent, FlowEventReceiver, FlowHandle, NodeKind};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 200;
@@ -22,7 +21,7 @@ const LIVE_EDIT_DELAY: Duration = Duration::from_millis(700);
 /// The running flow and its event stream.
 struct Running {
     handle: FlowHandle,
-    events: Receiver<FlowEvent>,
+    events: FlowEventReceiver,
 }
 
 pub struct MotApp {
@@ -145,7 +144,7 @@ impl MotApp {
         self.stop();
         self.state.statuses.clear();
         let flow = to_flow(&self.snarl).resolved(self.path.as_deref());
-        let (sender, events) = channel();
+        let (sender, events) = event_channel();
         match mot_flow::start(&flow, sender) {
             Ok(handle) => {
                 self.state.running = true;
@@ -176,7 +175,7 @@ impl MotApp {
         self.state.running = false;
     }
 
-    fn drain_events(&mut self, events: &Receiver<FlowEvent>) {
+    fn drain_events(&mut self, events: &FlowEventReceiver) {
         for event in events.try_iter().collect::<Vec<_>>() {
             self.handle_event(event);
         }
