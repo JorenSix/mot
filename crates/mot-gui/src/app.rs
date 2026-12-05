@@ -47,7 +47,7 @@ fn style() -> SnarlStyle {
 }
 
 impl MotApp {
-    pub fn new(path: Option<PathBuf>) -> MotApp {
+    pub fn new(path: Option<PathBuf>, run: bool) -> MotApp {
         let mut app = MotApp {
             snarl: Snarl::new(),
             state: EditorState::default(),
@@ -60,7 +60,12 @@ impl MotApp {
         };
         app.refresh_midi();
         match path {
-            Some(path) => app.open(path),
+            Some(path) => {
+                app.open(path);
+                if run && app.path.is_some() {
+                    app.start();
+                }
+            }
             None => app.info("Right-click the canvas to add nodes. Drag from a pin to connect."),
         }
         app

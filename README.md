@@ -176,7 +176,7 @@ The roundtrip time for a midi message send over BTLE is much worse: with an ESP3
 
 ## mot-gui node editor
 
-`mot-gui` is a desktop app in which the parts of mot are nodes on a canvas. Start it with `mot-gui`, or `mot-gui flow.json` to open a flow.
+`mot-gui` is a desktop app in which the parts of mot are nodes on a canvas. Start it with `mot-gui`, with `mot-gui flow.json` to open a flow, or with `mot-gui --run flow.json` to open a flow and start it right away.
 
 * Right-click the canvas to add a node. Drag from an output pin to an input pin to connect two nodes. Orange pins carry MIDI, blue pins carry OSC. Connections between different types are refused. A Monitor accepts both.
 * Each node holds its own settings. MIDI nodes select a port from the list, by name, by index, or as a new virtual port (macOS and Linux). A port name may be part of the full name, for example `IAC`. A port name only connects to a port that already exists; the node shows which port it matches. To create a new port that other apps can use, choose *Virtual port*. OSC Receive has a host and a UDP port to listen on, and can advertise itself via mDNS. OSC Send has a target host and UDP port, and lists OSC services found via mDNS. A Lua Processor has a script picker and a *Reload script* button.
