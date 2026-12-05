@@ -34,6 +34,20 @@ impl OscSender {
             .map_err(|error| format!("Could not send OSC message to {}: {error}", self.to_addr))?;
         Ok(())
     }
+
+    /// Sends an already built OSC message or bundle.
+    pub fn send_packet(&self, packet: &OscPacket) -> Result<(), String> {
+        let msg_buf = encoder::encode(packet)
+            .map_err(|error| format!("Could not encode OSC packet: {error}"))?;
+        self.sock.send_to(&msg_buf, self.to_addr)
+            .map_err(|error| format!("Could not send OSC packet to {}: {error}", self.to_addr))?;
+        Ok(())
+    }
+
+    /// The destination address.
+    pub fn target(&self) -> SocketAddrV4 {
+        self.to_addr
+    }
 }
 
 pub struct OscServer<F> {
@@ -153,6 +167,26 @@ mod baseline_tests {
         // An IPv4 UDP payload cannot exceed 65,507 bytes on any platform.
         let oversized = OscType::Blob(vec![0; 70_000]);
         assert!(sender.send("/test".into(), vec![oversized]).unwrap_err().contains("Could not send OSC message"));
+    }
+
+    #[test]
+    fn osc_sender_sends_packets_including_bundles() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sender = OscSender::new(receiver.local_addr().unwrap().to_string()).unwrap();
+        assert_eq!(sender.target(), match receiver.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            _ => unreachable!(),
+        });
+        let bundle = OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime { seconds: 0, fractional: 1 },
+            content: vec![OscPacket::Message(OscMessage { addr: "/b".into(), args: vec![OscType::Int(7)] })],
+        });
+        sender.send_packet(&bundle).unwrap();
+        let mut buf = [0; 1536];
+        let (size, _) = receiver.recv_from(&mut buf).unwrap();
+        let (_, packet) = rosc::decoder::decode_udp(&buf[..size]).unwrap();
+        assert_eq!(packet, bundle);
     }
 
     #[test]

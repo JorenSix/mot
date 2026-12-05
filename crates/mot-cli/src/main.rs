@@ -1,4 +1,6 @@
 
+mod run;
+
 use clap::{Arg, Command};
 use mot_core::bridge::{is_host_with_port, midi_to_osc_args, parse_osc_line, OscToMidi};
 use mot_core::osc_io::OscSender;
@@ -443,6 +445,18 @@ fn main() {
                 .long("script")
                 .required_unless_present("list")
                 .help("Path to the Lua script file"))
+        )
+        .subcommand(Command::new("run")
+            .about("Run a flow file saved by mot-gui (JSON)")
+            .arg(Arg::new("verbose")
+                .short('v')
+                .num_args(0)
+                .required(false)
+                .help("print debug information verbosely"))
+            .arg(Arg::new("flow")
+                .required(true)
+                .value_name("flow.json")
+                .help("Path to the flow file"))
         ).get_matches();
     
     let running = setup_interrupt_handler();
@@ -587,5 +601,13 @@ fn main() {
                 processor.process_midi(running.clone());
             }
         }
+    }
+
+    if let Some(sub_matches) = matches.subcommand_matches("run") {
+        let flow_path = sub_matches.get_one::<String>("flow").unwrap();
+        let verbose =
+            sub_matches.value_source("verbose") == Some(clap::parser::ValueSource::CommandLine);
+        let code = run::run_flow(std::path::Path::new(flow_path), verbose, running.clone());
+        std::process::exit(code);
     }
 }
