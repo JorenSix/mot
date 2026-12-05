@@ -10,3 +10,9 @@ repository.workspace = true
 
 [dependencies]
 mot-flow.workspace = true
+mot-core.workspace = true
+eframe = "0.37"
+egui = "0.37"
+egui-snarl = { version = "0.13", features = ["serde"] }
+rfd = "0.18"
+mdns-sd.workspace = true
