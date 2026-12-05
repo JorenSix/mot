@@ -75,10 +75,26 @@ pub struct EditorState {
     pub midi_outputs: Vec<String>,
     pub osc_services: Vec<(String, String)>,
     pub actions: Vec<Action>,
+    /// Unsaved changes.
     pub changed: bool,
+    /// When the flow was last edited while running; the app restarts the
+    /// flow shortly after so edits take effect.
+    pub restart_requested: Option<Instant>,
 }
 
 impl EditorState {
+    /// Records an edit. A node's old error no longer applies once it is edited.
+    pub fn mark_changed(&mut self, node: Option<u32>) {
+        self.changed = true;
+        if let Some(status) = node.and_then(|id| self.statuses.get_mut(&id)) {
+            status.error = None;
+            status.warning = None;
+        }
+        if self.running {
+            self.restart_requested = Some(Instant::now());
+        }
+    }
+
     pub fn status(&mut self, node: u32) -> &mut NodeStatus {
         self.statuses.entry(node).or_default()
     }
@@ -149,12 +165,9 @@ impl SnarlViewer<GuiNode> for FlowViewer<'_> {
         let id = gui_node.id;
         ui.vertical(|ui| {
             ui.set_max_width(260.0);
-            let running = self.state.running;
-            ui.add_enabled_ui(!running, |ui| {
-                if node_settings(ui, id, &mut gui_node.kind, self.state) {
-                    self.state.changed = true;
-                }
-            });
+            if node_settings(ui, id, &mut gui_node.kind, self.state) {
+                self.state.mark_changed(Some(id));
+            }
             node_controls(ui, id, &gui_node.kind, self.state);
             node_status(ui, id, &gui_node.kind, self.state);
         });
@@ -165,16 +178,12 @@ impl SnarlViewer<GuiNode> for FlowViewer<'_> {
     }
 
     fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut Ui, snarl: &mut Snarl<GuiNode>) {
-        if self.state.running {
-            ui.label("Stop the flow to add nodes");
-            return;
-        }
         ui.label(RichText::new("Add node").strong());
         for kind in NodeKind::catalog() {
             if ui.button(kind.title()).clicked() {
                 let id = next_id(snarl);
                 snarl.insert_node(pos, GuiNode { id, kind });
-                self.state.changed = true;
+                self.state.mark_changed(None);
                 ui.close();
             }
         }
@@ -192,52 +201,44 @@ impl SnarlViewer<GuiNode> for FlowViewer<'_> {
         ui: &mut Ui,
         snarl: &mut Snarl<GuiNode>,
     ) {
-        let enabled = !self.state.running;
-        if ui.add_enabled(enabled, egui::Button::new("Duplicate")).clicked() {
+        if ui.button("Duplicate").clicked() {
             let kind = snarl[node].kind.clone();
             let pos = snarl.get_node_info(node).map_or(egui::Pos2::ZERO, |info| info.pos) + egui::vec2(30.0, 30.0);
             let id = next_id(snarl);
             snarl.insert_node(pos, GuiNode { id, kind });
-            self.state.changed = true;
+            self.state.mark_changed(None);
             ui.close();
         }
-        if ui.add_enabled(enabled, egui::Button::new("Remove")).clicked() {
+        if ui.button("Remove").clicked() {
             let removed = snarl.remove_node(node);
             self.state.statuses.remove(&removed.id);
-            self.state.changed = true;
+            self.state.mark_changed(None);
             ui.close();
         }
     }
 
     fn connect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<GuiNode>) {
-        if self.state.running {
-            return;
-        }
         let ok = can_connect(&snarl[from.id.node].kind, from.id.output, &snarl[to.id.node].kind, to.id.input);
-        if ok && from.id.node != to.id.node {
-            snarl.connect(from.id, to.id);
-            self.state.changed = true;
+        if ok && from.id.node != to.id.node && snarl.connect(from.id, to.id) {
+            self.state.mark_changed(None);
         }
     }
 
     fn disconnect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<GuiNode>) {
-        if !self.state.running {
-            snarl.disconnect(from.id, to.id);
-            self.state.changed = true;
+        if snarl.disconnect(from.id, to.id) {
+            self.state.mark_changed(None);
         }
     }
 
     fn drop_outputs(&mut self, pin: &OutPin, snarl: &mut Snarl<GuiNode>) {
-        if !self.state.running {
-            snarl.drop_outputs(pin.id);
-            self.state.changed = true;
+        if snarl.drop_outputs(pin.id) > 0 {
+            self.state.mark_changed(None);
         }
     }
 
     fn drop_inputs(&mut self, pin: &InPin, snarl: &mut Snarl<GuiNode>) {
-        if !self.state.running {
-            snarl.drop_inputs(pin.id);
-            self.state.changed = true;
+        if snarl.drop_inputs(pin.id) > 0 {
+            self.state.mark_changed(None);
         }
     }
 }
@@ -246,8 +247,12 @@ impl SnarlViewer<GuiNode> for FlowViewer<'_> {
 fn node_settings(ui: &mut Ui, id: u32, kind: &mut NodeKind, state: &mut EditorState) -> bool {
     let mut changed = false;
     match kind {
-        NodeKind::MidiIn { port } => changed |= midi_port_picker(ui, id, port, &state.midi_inputs, &mut state.actions),
-        NodeKind::MidiOut { port } => changed |= midi_port_picker(ui, id, port, &state.midi_outputs, &mut state.actions),
+        NodeKind::MidiIn { port } => {
+            changed |= midi_port_picker(ui, id, port, &state.midi_inputs, &mut state.actions, PortDirection::Input)
+        }
+        NodeKind::MidiOut { port } => {
+            changed |= midi_port_picker(ui, id, port, &state.midi_outputs, &mut state.actions, PortDirection::Output)
+        }
         NodeKind::OscReceive { bind, mdns_name } => {
             changed |= host_port_editor(ui, "Listen on", bind, 0);
             let mut advertise = mdns_name.is_some();
@@ -364,7 +369,43 @@ fn labeled_text(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     .inner
 }
 
-fn midi_port_picker(ui: &mut Ui, id: u32, port: &mut MidiPort, names: &[String], actions: &mut Vec<Action>) -> bool {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PortDirection {
+    Input,
+    Output,
+}
+
+/// A one-line explanation of what the port setting will do when the flow starts.
+pub fn port_hint(port: &MidiPort, names: &[String], direction: PortDirection) -> (bool, String) {
+    let kind = if direction == PortDirection::Input { "input" } else { "output" };
+    match port {
+        MidiPort::Name(name) if name.trim().is_empty() => (false, "Type (part of) a port name".into()),
+        MidiPort::Name(name) => match mot_core::midi_io::find_port_by_name(names, name) {
+            Some(index) => (true, format!("Connects to {:?}", names[index])),
+            None => (
+                false,
+                format!("No MIDI {kind} named {name:?}. Choose \"Virtual port\" to create a port with this name."),
+            ),
+        },
+        MidiPort::Index(index) => match names.get(*index) {
+            Some(name) => (true, format!("Connects to {name:?}")),
+            None => (false, format!("No MIDI {kind} with index {index}")),
+        },
+        MidiPort::Virtual(_) if direction == PortDirection::Input => {
+            (true, "Creates a new port; other apps send to it".into())
+        }
+        MidiPort::Virtual(_) => (true, "Creates a new port; other apps receive from it".into()),
+    }
+}
+
+fn midi_port_picker(
+    ui: &mut Ui,
+    id: u32,
+    port: &mut MidiPort,
+    names: &[String],
+    actions: &mut Vec<Action>,
+    direction: PortDirection,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt(("midi", id))
@@ -409,6 +450,9 @@ fn midi_port_picker(ui: &mut Ui, id: u32, port: &mut MidiPort, names: &[String],
         MidiPort::Name(name) => changed |= labeled_text(ui, "Port name", name),
         MidiPort::Virtual(name) => changed |= labeled_text(ui, "Virtual name", name),
     }
+    let (ok, hint) = port_hint(port, names, direction);
+    let text = RichText::new(hint).small();
+    ui.label(if ok { text.weak() } else { text.color(WARNING_COLOR) });
     changed
 }
 
@@ -557,6 +601,31 @@ mod tests {
         assert_eq!(join_host_port(" 127.0.0.1 ", 9000), "127.0.0.1:9000");
         // A joined value is what the flow validation accepts.
         assert!(mot_core::bridge::is_host_with_port(&join_host_port("127.0.0.1", 0)).is_ok());
+    }
+
+    #[test]
+    fn port_hints_explain_names_and_virtual_ports() {
+        let names = vec!["FastTrack Pro MIDI".to_string(), "IAC Bus 1".to_string()];
+        let hint = |port: MidiPort, direction| port_hint(&port, &names, direction);
+        assert_eq!(hint(MidiPort::Name("iac".into()), PortDirection::Input), (true, "Connects to \"IAC Bus 1\"".into()));
+        let (ok, text) = hint(MidiPort::Name("newin".into()), PortDirection::Input);
+        assert!(!ok && text.contains("No MIDI input named \"newin\"") && text.contains("Virtual port"), "{text}");
+        assert!(!hint(MidiPort::Name(" ".into()), PortDirection::Output).0);
+        assert!(hint(MidiPort::Index(1), PortDirection::Output).0);
+        assert!(!hint(MidiPort::Index(5), PortDirection::Output).0);
+        assert!(hint(MidiPort::Virtual("newin".into()), PortDirection::Input).1.contains("send to it"));
+    }
+
+    #[test]
+    fn edits_clear_errors_and_request_a_restart_while_running() {
+        let mut state = EditorState::default();
+        state.status(1).error = Some("MIDI input port \"newin\" is not available".into());
+        state.mark_changed(Some(1));
+        assert!(state.changed && state.statuses[&1].error.is_none());
+        assert!(state.restart_requested.is_none(), "no restart when stopped");
+        state.running = true;
+        state.mark_changed(None);
+        assert!(state.restart_requested.is_some());
     }
 
     #[test]

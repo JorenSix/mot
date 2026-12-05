@@ -16,6 +16,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 const LOG_LINES: usize = 200;
+/// Wait after the last edit before restarting, so typing a name restarts once.
+const LIVE_EDIT_DELAY: Duration = Duration::from_millis(700);
 
 /// The running flow and its event stream.
 struct Running {
@@ -134,6 +136,7 @@ impl MotApp {
     }
 
     fn start(&mut self) {
+        self.state.restart_requested = None;
         self.stop();
         self.state.statuses.clear();
         let flow = to_flow(&self.snarl).resolved(self.path.as_deref());
@@ -231,6 +234,19 @@ impl MotApp {
                 }
                 Action::ReloadLua(node) => self.reload_lua(node),
             }
+        }
+    }
+
+    /// Restarts a running flow shortly after the last edit, so changed
+    /// settings and connections take effect without pressing Stop and Run.
+    fn apply_live_edits(&mut self) {
+        let Some(edited) = self.state.restart_requested else { return };
+        if self.running.is_none() {
+            self.state.restart_requested = None;
+        } else if edited.elapsed() >= LIVE_EDIT_DELAY {
+            self.state.restart_requested = None;
+            self.info("Flow changed, restarting");
+            self.start();
         }
     }
 
@@ -358,6 +374,7 @@ impl eframe::App for MotApp {
         });
 
         self.handle_actions();
+        self.apply_live_edits();
         if self.running.is_some() {
             ui.request_repaint_after(Duration::from_millis(50));
         } else {

@@ -207,7 +207,7 @@ pub enum PortSelector {
 }
 
 /// Finds a port by exact name, or else by case-insensitive substring.
-fn find_port_by_name(names: &[String], wanted: &str) -> Option<usize> {
+pub fn find_port_by_name(names: &[String], wanted: &str) -> Option<usize> {
     names.iter().position(|name| name == wanted).or_else(|| {
         let wanted = wanted.to_lowercase();
         names.iter().position(|name| name.to_lowercase().contains(&wanted))
@@ -223,8 +223,13 @@ fn resolve_port(names: &[String], selector: &PortSelector, kind: &str) -> Result
                 Err(format!("MIDI {kind} port {index} is not available"))
             }
         }
-        PortSelector::Name(name) => find_port_by_name(names, name)
-            .ok_or_else(|| format!("MIDI {kind} port {name:?} is not available")),
+        PortSelector::Name(name) => find_port_by_name(names, name).ok_or_else(|| {
+            let available = if names.is_empty() { "none".to_string() } else { names.join(", ") };
+            format!(
+                "MIDI {kind} port {name:?} is not available (available {kind} ports: {available}). \
+                 Use a virtual port to create a new port with this name."
+            )
+        }),
         PortSelector::Virtual(_) => unreachable!("virtual ports are not resolved"),
     }
 }
@@ -330,7 +335,8 @@ mod selector_tests {
         assert_eq!(resolve_port(&names, &PortSelector::Index(1), "input"), Ok(1));
         assert!(resolve_port(&names, &PortSelector::Index(2), "input").unwrap_err().contains("not available"));
         assert_eq!(resolve_port(&names, &PortSelector::Name("b".into()), "output"), Ok(1));
-        assert!(resolve_port(&names, &PortSelector::Name("c".into()), "output").is_err());
+        let error = resolve_port(&names, &PortSelector::Name("c".into()), "output").unwrap_err();
+        assert!(error.contains("available output ports: a, b") && error.contains("virtual port"), "{error}");
     }
 
     #[test]
