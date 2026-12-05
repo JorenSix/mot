@@ -421,10 +421,10 @@ fn node_controls(ui: &mut Ui, id: u32, kind: &NodeKind, state: &mut EditorState)
                 state.actions.push(Action::Trigger(id));
             }
         }
-        NodeKind::LuaProcessor { .. } => {
-            if ui.button("Reload script").on_hover_text("Check the script, and restart the flow if it runs").clicked() {
-                state.actions.push(Action::ReloadLua(id));
-            }
+        NodeKind::LuaProcessor { .. }
+            if ui.button("Reload script").on_hover_text("Check the script, and restart the flow if it runs").clicked() =>
+        {
+            state.actions.push(Action::ReloadLua(id));
         }
         _ => {}
     }

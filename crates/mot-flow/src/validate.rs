@@ -2,6 +2,7 @@
 
 use crate::model::{Flow, MidiPort, NodeKind};
 use mot_core::bridge::{is_host_with_port, parse_osc_line};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -36,10 +37,11 @@ pub fn validate(flow: &Flow) -> Vec<FlowError> {
     let mut errors = Vec::new();
     let mut kinds: HashMap<u32, &NodeKind> = HashMap::new();
     for node in &flow.nodes {
-        if kinds.contains_key(&node.id) {
-            errors.push(FlowError::node(node.id, "duplicate node id"));
-        } else {
-            kinds.insert(node.id, &node.kind);
+        match kinds.entry(node.id) {
+            Entry::Occupied(_) => errors.push(FlowError::node(node.id, "duplicate node id")),
+            Entry::Vacant(entry) => {
+                entry.insert(&node.kind);
+            }
         }
         check_settings(node.id, &node.kind, &mut errors);
     }
