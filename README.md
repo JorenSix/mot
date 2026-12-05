@@ -205,12 +205,14 @@ Monitor output and transient warnings share a separate queue of at most 256 even
 
 ### Running a flow without the GUI
 
-A flow saved in `mot-gui` runs the same way on the command line, for example on a Raspberry Pi without a display:
+A flow saved in `mot-gui` can run on the command line, for example on a Raspberry Pi without a display:
 
 ~~~~~~bash
 mot run flow.json
 mot run -v flow.json   # also print when each node starts and stops
 ~~~~~~
+
+Manual MIDI and Manual OSC nodes require the GUI *Send* button. `mot run` does not provide manual triggers, so these nodes remain idle; their downstream nodes receive nothing from them. This also applies to the *osc_send* GUI preset. To send OSC from standard input without the GUI, use `mot osc_send host:port` instead.
 
 `mot run` checks the flow first and lists any problems. Monitor output goes to standard output, prefixed with the node id. Node errors go to standard error. It stops on Ctrl+C or when every node has stopped, and exits with status 1 when a node failed. Relative Lua script paths are kept as written in the file. When a flow runs, in `mot run` or in `mot-gui`, they are looked up relative to the working directory, then to the folder of the flow file, then to the folder of the executable, where the release archives keep `scripts/`. Lua initialization has a two-second execution budget. A Lua script executing Lua instructions in an endless loop is interrupted when the flow stops, including during initialization. The execution hook cannot interrupt a blocking native function call. Reload validation runs in the background so it does not block the GUI.
 
