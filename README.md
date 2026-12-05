@@ -197,6 +197,12 @@ The roundtrip time for a midi message send over BTLE is much worse: with an ESP3
 | Manual OSC | | OSC | Sends an `osc_send`-style line on a button press |
 | Manual MIDI | | MIDI | Sends MIDI bytes on a button press |
 
+### Flow overload behavior
+
+Each node input holds at most 256 pending messages. If a consumer cannot keep up, new messages for that input are dropped; other downstream nodes continue independently. Enqueueing never waits for a consumer, including inside MIDI callbacks. Manual nodes accept at most one pending button trigger and reject further triggers until it is consumed. Overload can drop MIDI note-off messages, so reduce the input rate or simplify processing if a flow cannot keep up.
+
+Monitor output and transient warnings share a separate queue of at most 256 events. New monitor lines and warnings are discarded when that queue is full, including when CLI output is blocked or the GUI is busy. Node start, listening, failure and stop events are retained reliably; their storage is bounded by the number of nodes. The monitor display's 100-line history is an additional display limit.
+
 ### Running a flow without the GUI
 
 A flow saved in `mot-gui` runs the same way on the command line, for example on a Raspberry Pi without a display:
